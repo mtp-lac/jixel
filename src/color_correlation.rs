@@ -470,7 +470,8 @@ fn compute_cmap_tile(
                 continue;
             }
             let stride = opsin.xsize();
-            let offset = py * stride + px;
+            // Band slabs store only their rows; index from the slab top.
+            let offset = (py - opsin.y_offset()) * stride + px;
             (ctx.dct8x8)(
                 DctInput::new(&opsin.plane_data(1)[offset..], stride),
                 &mut block_y,
@@ -783,7 +784,8 @@ fn compute_cmap_tile_rdo(
                 continue;
             }
             let stride = opsin.xsize();
-            let offset = py * stride + px;
+            // Band slabs store only their rows; index from the slab top.
+            let offset = (py - opsin.y_offset()) * stride + px;
             (ctx.dct8x8)(
                 DctInput::new(&opsin.plane_data(1)[offset..], stride),
                 &mut block_y,

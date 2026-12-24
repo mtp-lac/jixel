@@ -1535,7 +1535,45 @@ impl PendingJpegEntropyCode {
     /// JPEG way: single-symbol contexts isolated from the prefix-cost
     /// seeding. `histograms.len()` is the context count.
     pub(crate) fn cluster(
+        histograms: Vec<Histogram>,
+        huffman_pool: &mut Vec<HuffmanNode>,
+        pool: Option<&ThreadPool>,
+    ) -> Self {
+        Self::cluster_prefix(
+            histograms,
+            true,
+            super::cluster::CLUSTERS_LIMIT,
+            huffman_pool,
+            pool,
+        )
+    }
+
+    /// Clusters per-context histograms the VarDCT way
+    /// (`optimize_entropy_code_ac_streams`): no single-symbol isolation,
+    /// `max_clusters` from the tier's wide-clustering gate.
+    pub(crate) fn cluster_vardct(
+        histograms: Vec<Histogram>,
+        wide_clustering: bool,
+        huffman_pool: &mut Vec<HuffmanNode>,
+        pool: Option<&ThreadPool>,
+    ) -> Self {
+        Self::cluster_prefix(
+            histograms,
+            false,
+            if wide_clustering {
+                super::cluster::CLUSTERS_LIMIT
+            } else {
+                super::cluster::FAST_CLUSTERS_LIMIT
+            },
+            huffman_pool,
+            pool,
+        )
+    }
+
+    fn cluster_prefix(
         mut histograms: Vec<Histogram>,
+        isolate_single_symbol: bool,
+        max_clusters: usize,
         huffman_pool: &mut Vec<HuffmanNode>,
         pool: Option<&ThreadPool>,
     ) -> Self {
@@ -1545,10 +1583,63 @@ impl PendingJpegEntropyCode {
             &mut histograms,
             &mut context_map,
             huffman_pool,
-            true,
-            super::cluster::CLUSTERS_LIMIT,
+            isolate_single_symbol,
+            max_clusters,
             pool,
         );
+        Self {
+            configs: vec![HybridUintConfig::DEFAULT; histograms.len()],
+            histograms,
+            context_map,
+            num_contexts,
+            small: false,
+        }
+    }
+
+    /// The coarse context merge of `optimize_entropy_code_ac_streams_fast`
+    /// (UltraFast) from per-context histograms.
+    pub(crate) fn cluster_coarse(histograms: Vec<Histogram>) -> Self {
+        const COARSE_CLUSTERS: usize = 64;
+        const NZ_CONTEXTS: usize = crate::ac_context::K_NON_ZERO_BUCKETS;
+        let num_contexts = histograms.len();
+        let mut coarse = vec![Histogram::new(); COARSE_CLUSTERS];
+        let mut coarse_map = vec![0usize; num_contexts];
+        for (context, histogram) in histograms.iter().enumerate() {
+            let bucket = if context < NZ_CONTEXTS {
+                context * (COARSE_CLUSTERS / 2) / NZ_CONTEXTS
+            } else {
+                let z_contexts = num_contexts - NZ_CONTEXTS;
+                COARSE_CLUSTERS / 2
+                    + (context - NZ_CONTEXTS) * (COARSE_CLUSTERS / 2) / z_contexts.max(1)
+            };
+            coarse_map[context] = bucket.min(COARSE_CLUSTERS - 1);
+            let dst = &mut coarse[coarse_map[context]];
+            for (out, &count) in dst.counts.iter_mut().zip(histogram.counts.iter()) {
+                *out += count;
+            }
+            dst.total_count += histogram.total_count;
+        }
+        let mut dense = [u8::MAX; COARSE_CLUSTERS];
+        let mut histograms = Vec::new();
+        for (bucket, histogram) in coarse.into_iter().enumerate() {
+            if histogram.total_count != 0 {
+                dense[bucket] = histograms.len() as u8;
+                histograms.push(histogram);
+            }
+        }
+        if histograms.is_empty() {
+            histograms.push(Histogram::new());
+        }
+        let context_map: Vec<u8> = coarse_map
+            .into_iter()
+            .map(|bucket| {
+                if dense[bucket] != u8::MAX {
+                    dense[bucket]
+                } else {
+                    0
+                }
+            })
+            .collect();
         Self {
             configs: vec![HybridUintConfig::DEFAULT; histograms.len()],
             histograms,
@@ -2629,6 +2720,42 @@ pub(crate) fn accumulate_context_histograms_with(
             configs[context_map[token.context as usize] as usize],
         )
         .0
+    };
+    if let Some(populations) =
+        parallel_context_populations(&slices, histograms.len(), Some(pool), scratch, symbol)
+    {
+        populations.for_each(|context, histogram| {
+            let dst = &mut histograms[context];
+            for (count, &added) in dst.counts.iter_mut().zip(&histogram.counts) {
+                *count += added;
+            }
+            dst.total_count += histogram.total_count;
+        });
+    } else {
+        for tokens in streams {
+            for token in tokens {
+                histograms[token.context as usize].add(symbol(token));
+            }
+        }
+    }
+}
+
+/// Adds one band of token streams to per-context histograms under one
+/// hybrid-uint config, symbols capped at the alphabet end: one config
+/// group's rows for [`smooth_context_map_banded`], counted exactly as
+/// the stream counter counts them.
+pub(crate) fn accumulate_context_rows(
+    streams: &[Vec<Token>],
+    config: HybridUintConfig,
+    histograms: &mut [Histogram],
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) {
+    let slices: Vec<TokenSlice<'_>> = streams.iter().map(TokenSlice::from).collect();
+    let symbol = |token: &Token| {
+        uint_encode_with_config(token.value, config)
+            .0
+            .min(ALPHABET_SIZE as u32 - 1)
     };
     if let Some(populations) =
         parallel_context_populations(&slices, histograms.len(), Some(pool), scratch, symbol)
@@ -3747,9 +3874,21 @@ where
     I: IntoIterator,
     I::Item: Into<TokenSlice<'a>>,
 {
-    /// The shortest path is linear in the clusters and so is its price table.
+    if !smooth_context_map_possible(code) {
+        return false;
+    }
+    let num_contexts = code.context_map.len();
+    let streams: Vec<TokenSlice<'_>> = streams.into_iter().map(Into::into).collect();
+    let group_configs = distinct_configs(code);
+    let rows = ContextRows::count(&streams, num_contexts, &group_configs, pool, scratch);
+    smooth_with_rows(code, &group_configs, &rows, pool, scratch)
+}
+
+/// Whether [`smooth_context_map`] could change `code` at all: its
+/// token-independent preconditions. The chunked encoder checks this
+/// before paying a re-tokenize walk to count the rows.
+pub(crate) fn smooth_context_map_possible(code: &OwnedEntropyCode) -> bool {
     const MAX_CLUSTERS: usize = 64;
-    const ROUNDS: usize = 3;
     let num_contexts = code.context_map.len();
     if code.orig_context_map.is_some()
         || num_contexts <= 1
@@ -3757,18 +3896,72 @@ where
     {
         return false;
     }
-    let breaks = |map: &[u8]| map.windows(2).filter(|w| w[0] != w[1]).count();
-    if breaks(&code.context_map) < code.hybrid_uint_configs.len() {
-        return false;
-    }
-    let streams: Vec<TokenSlice<'_>> = streams.into_iter().map(Into::into).collect();
+    let breaks = code.context_map.windows(2).filter(|w| w[0] != w[1]).count();
+    breaks >= code.hybrid_uint_configs.len()
+}
+
+/// The distinct hybrid-uint configs of `code`, in first-use order: the
+/// config groups [`smooth_context_map_banded`] counts rows under.
+pub(crate) fn smooth_config_groups(code: &OwnedEntropyCode) -> Vec<HybridUintConfig> {
+    distinct_configs(code)
+}
+
+fn distinct_configs(code: &OwnedEntropyCode) -> Vec<HybridUintConfig> {
     let mut group_configs: Vec<HybridUintConfig> = Vec::new();
     for &config in &code.hybrid_uint_configs {
         if !group_configs.contains(&config) {
             group_configs.push(config);
         }
     }
-    let rows = ContextRows::count(&streams, num_contexts, &group_configs, pool, scratch);
+    group_configs
+}
+
+/// [`smooth_context_map`] from per-context histograms counted band by
+/// band: `rows[g][context]` is the context's symbol histogram under
+/// config group `g` of [`smooth_config_groups`], with symbols capped
+/// at the alphabet end exactly as the stream counter caps them.
+pub(crate) fn smooth_context_map_banded(
+    code: &mut OwnedEntropyCode,
+    rows: &[Vec<Histogram>],
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> bool {
+    if !smooth_context_map_possible(code) {
+        return false;
+    }
+    let group_configs = distinct_configs(code);
+    debug_assert_eq!(rows.len(), group_configs.len());
+    let rows: Vec<ContextRows> = rows
+        .iter()
+        .map(|group| {
+            let mut offsets = Vec::with_capacity(group.len() + 1);
+            let mut counts = Vec::new();
+            offsets.push(0);
+            for histogram in group {
+                let width = histogram
+                    .counts
+                    .iter()
+                    .rposition(|&count| count != 0)
+                    .map_or(0, |symbol| symbol + 1);
+                counts.extend_from_slice(&histogram.counts[..width]);
+                offsets.push(counts.len());
+            }
+            ContextRows { offsets, counts }
+        })
+        .collect();
+    smooth_with_rows(code, &group_configs, &rows, pool, scratch)
+}
+
+fn smooth_with_rows(
+    code: &mut OwnedEntropyCode,
+    group_configs: &[HybridUintConfig],
+    rows: &[ContextRows],
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> bool {
+    const ROUNDS: usize = 3;
+    let num_contexts = code.context_map.len();
+    let breaks = |map: &[u8]| map.windows(2).filter(|w| w[0] != w[1]).count();
     let used: Vec<usize> = (0..num_contexts)
         .filter(|&context| !rows[0].row(context).is_empty())
         .collect();

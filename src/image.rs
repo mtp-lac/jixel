@@ -33,7 +33,12 @@ use crate::util::{EncodeError, try_vec};
 pub(crate) struct Plane<T> {
     data: Vec<T>,
     xsize: usize,
+    /// Full image height. A band slab (see [`Plane::new_band`]) stores
+    /// only rows `y_offset..y_offset + stored_rows` but still reports
+    /// the full height, so bounds clamping against `ysize()` matches
+    /// the whole image; `row`/`row_mut` take absolute image rows.
     ysize: usize,
+    y_offset: usize,
 }
 
 impl<T: Copy + Default> Plane<T> {
@@ -42,6 +47,24 @@ impl<T: Copy + Default> Plane<T> {
             data: vec![T::default(); xsize * ysize],
             xsize,
             ysize,
+            y_offset: 0,
+        }
+    }
+
+    /// A horizontal band slab of a taller image: `stored_rows` rows
+    /// starting at absolute row `y_offset`, reporting `full_ysize`.
+    pub(crate) fn new_band(
+        xsize: usize,
+        full_ysize: usize,
+        y_offset: usize,
+        stored_rows: usize,
+    ) -> Self {
+        debug_assert!(y_offset + stored_rows <= full_ysize);
+        Self {
+            data: vec![T::default(); xsize * stored_rows],
+            xsize,
+            ysize: full_ysize,
+            y_offset,
         }
     }
 
@@ -51,6 +74,7 @@ impl<T: Copy + Default> Plane<T> {
             data: vec![val; xsize * ysize],
             xsize,
             ysize,
+            y_offset: 0,
         }
     }
 
@@ -66,11 +90,13 @@ impl<T: Copy + Default> Plane<T> {
             data: try_vec![val; len]?,
             xsize,
             ysize,
+            y_offset: 0,
         })
     }
 
     #[cfg(feature = "extraslow")]
     fn resize(&mut self, xsize: usize, ysize: usize) {
+        debug_assert_eq!(self.y_offset, 0);
         self.data.resize(xsize * ysize, T::default());
         self.xsize = xsize;
         self.ysize = ysize;
@@ -84,13 +110,30 @@ impl<T: Copy + Default> Plane<T> {
     pub(crate) fn ysize(&self) -> usize {
         self.ysize
     }
+    /// Absolute row of the first stored row (0 except for band slabs).
+    #[inline]
+    pub(crate) fn y_offset(&self) -> usize {
+        self.y_offset
+    }
+    /// Rows actually stored (`ysize()` for whole planes).
+    #[inline]
+    pub(crate) fn stored_rows(&self) -> usize {
+        if self.xsize == 0 {
+            0
+        } else {
+            self.data.len() / self.xsize
+        }
+    }
 
     #[inline]
     pub(crate) fn row(&self, y: usize) -> &[T] {
         let w = self.xsize;
+        let y = y - self.y_offset;
         &self.data[y * w..(y + 1) * w]
     }
 
+    /// The stored rows only: for a band slab this is the slab, not the
+    /// whole image.
     #[inline]
     pub(crate) fn as_slice(&self) -> &[T] {
         &self.data
@@ -104,6 +147,7 @@ impl<T: Copy + Default> Plane<T> {
     #[inline]
     pub(crate) fn row_mut(&mut self, y: usize) -> &mut [T] {
         let w = self.xsize;
+        let y = y - self.y_offset;
         &mut self.data[y * w..(y + 1) * w]
     }
 }
@@ -122,7 +166,12 @@ impl<T: Copy + Default> Image3<T> {
         let len = xsize.checked_mul(ysize).expect("image dimensions overflow");
         assert!(data.iter().all(|plane| plane.len() == len));
         Self {
-            planes: data.map(|data| Plane { data, xsize, ysize }),
+            planes: data.map(|data| Plane {
+                data,
+                xsize,
+                ysize,
+                y_offset: 0,
+            }),
         }
     }
 
@@ -162,6 +211,29 @@ impl<T: Copy + Default> Image3<T> {
                 Plane::try_new(xsize, ysize)?,
             ],
         })
+    }
+
+    /// A horizontal band slab of a taller image (see [`Plane::new_band`]):
+    /// rows are addressed absolutely, `ysize()` is the full height.
+    pub(crate) fn new_band(
+        xsize: usize,
+        full_ysize: usize,
+        y_offset: usize,
+        stored_rows: usize,
+    ) -> Self {
+        Self {
+            planes: [
+                Plane::new_band(xsize, full_ysize, y_offset, stored_rows),
+                Plane::new_band(xsize, full_ysize, y_offset, stored_rows),
+                Plane::new_band(xsize, full_ysize, y_offset, stored_rows),
+            ],
+        }
+    }
+
+    /// Absolute row of the first stored row (0 except for band slabs).
+    #[inline]
+    pub(crate) fn y_offset(&self) -> usize {
+        self.planes[0].y_offset()
     }
 
     /// Reuse pixel storage for a new image that the caller will overwrite.
@@ -204,7 +276,8 @@ impl<T: Copy + Default> Image3<T> {
 
     /// Whole plane as a contiguous row-major slice (length `xsize*ysize`).
     /// Lets hot inner loops index `data[y*w + x]` directly instead of paying a
-    /// row-slice creation per access through `plane_row`.
+    /// row-slice creation per access through `plane_row`. For a band slab
+    /// this is only the stored rows: index `(y - y_offset()) * w + x`.
     pub(crate) fn plane_data(&self, c: usize) -> &[T] {
         &self.planes[c].data
     }
@@ -223,7 +296,8 @@ impl<T: Copy + Default> Image3<T> {
     /// Split every plane into `n` disjoint row-bands of `[r, g, b]` slices, for
     /// per-pixel passes that run bands in parallel.
     pub(crate) fn row_bands_mut(&mut self, n: usize) -> Vec<[&mut [T]; 3]> {
-        let (w, h) = (self.xsize(), self.ysize());
+        // Bands cover the stored rows (the whole image, or one band slab).
+        let (w, h) = (self.xsize(), self.planes[0].stored_rows());
         let n = n.max(1).min(h.max(1));
         let band = h.div_ceil(n);
         let [p0, p1, p2] = &mut self.planes;

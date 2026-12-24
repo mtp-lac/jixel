@@ -57,7 +57,7 @@ mod selection_quantizer;
 #[cfg(feature = "extraslow")]
 pub(crate) use selection_quantizer::enabled as content_selection_enabled;
 
-pub(crate) use matrix_overhead::account_matrix_headers;
+pub(crate) use matrix_overhead::{MatrixHeaderAccounting, account_matrix_headers};
 pub(crate) use rate_prices::RatePrices;
 use rate_prices::RatePricesScope;
 
@@ -486,7 +486,10 @@ fn dct_input<'a, const W: usize, const H: usize>(
 ) -> DctInput<'a, W, H> {
     if W <= plane.xsize().saturating_sub(px) && H <= plane.ysize().saturating_sub(py) {
         let stride = plane.xsize();
-        DctInput::new(&plane.as_slice()[py * stride + px..], stride)
+        DctInput::new(
+            &plane.as_slice()[(py - plane.y_offset()) * stride + px..],
+            stride,
+        )
     } else {
         gather_pixels(plane, px, py, W, H, &mut tmp[..W * H]);
         DctInput::new(&tmp[..W * H], W)

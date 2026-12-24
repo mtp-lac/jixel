@@ -62,7 +62,6 @@ use crate::color_correlation::choose_ytob_dc;
 use crate::dc_group_data::DcGroupData;
 use crate::encode_image::AlphaPlane;
 use crate::encoding_context::{EncodingContext, FrameRole};
-use crate::entropy::write_token;
 use crate::image::Image3F;
 use crate::noise::GrainPass;
 use crate::patches::VarDctFrameKind;
@@ -1656,19 +1655,7 @@ fn encode_frame_core_inner(
     }
     #[cfg(not(feature = "extraslow"))]
     drop(opsin_image);
-
-    /// A weighted-predictor candidate whose estimate under the incumbent's
-    /// code is this much worse (per 10 000) is not coded: on 30 encodes the
-    /// closest candidate that then won sat at +0.8 ‰, the worst miss of the
-    /// estimate against the coded candidate at 4 ‰ on losers only.
-    const DC_WP_SKIP_MARGIN_PER_10K: u64 = 15;
-    // The DC streams' weighted-predictor parameters: libjxl presets raced on
-    // the complete DC coding (the MA-learned tree is learned once and
-    // re-tokenized under each), then the parameters fitted from the winning
-    // preset on a proxy and priced exactly once. Fast and Medium race the
-    // second preset only, MediumSlow and Slow also fit when it wins (a fit
-    // from the default never paid), ExtraSlow races all four and always fits.
-    let mut dc_entropy = super::dc_entropy::prepare_dc_entropy(
+    let dc_entropy = super::dc_entropy::prepare_dc_entropy(
         ctx,
         scratch,
         &dc_datas,
@@ -1679,70 +1666,16 @@ fn encode_frame_core_inner(
         crate::weighted_predictor::WpParams::DEFAULT,
         None,
     );
-    let wp_effort = ctx.speed.effort();
-    let wp_full = wp_effort.dc_wp_fit();
-    if (wp_full || wp_effort.dc_wp_race) && !use_dc_frame {
-        let mut best_bits = dc_entropy.bits(dim.num_dc_groups, scratch);
-        let mut offer = |params: crate::weighted_predictor::WpParams,
-                         dc_entropy: &mut super::dc_entropy::DcEntropy,
-                         scratch: &mut CoderScratch| {
-            // Under the MA arm the candidate parameters are priced first
-            // under the incumbent's tree and code.
-            if let Some(dc) = dc_entropy.dc_tokens_with_wp(ctx, scratch, &dc_datas, params) {
-                let estimate =
-                    dc_entropy.bits_with(dim.num_dc_groups, scratch, &dc, params, &dc_entropy.code);
-                if estimate * 10_000 >= best_bits * (10_000 + DC_WP_SKIP_MARGIN_PER_10K) {
-                    return;
-                }
-                if let Some(code) = dc_entropy.warmed_code(ctx, scratch, &dc) {
-                    let bits = dc_entropy.bits_with(dim.num_dc_groups, scratch, &dc, params, &code);
-                    if bits < best_bits {
-                        best_bits = bits;
-                        if let std::borrow::Cow::Owned(dc) = dc {
-                            dc_entropy.dc = dc;
-                        }
-                        dc_entropy.code = code;
-                        dc_entropy.wp_params = params;
-                    }
-                    return;
-                }
-            }
-            let candidate = super::dc_entropy::prepare_dc_entropy(
-                ctx,
-                scratch,
-                &dc_datas,
-                dim.num_dc_groups,
-                epf_sharpness,
-                use_dc_frame,
-                distance,
-                params,
-                dc_entropy.ma_tree.as_ref(),
-            );
-            let bits = candidate.bits(dim.num_dc_groups, scratch);
-            if bits < best_bits {
-                best_bits = bits;
-                *dc_entropy = candidate;
-            }
-        };
-        let presets = &crate::weighted_predictor::WpParams::PRESETS;
-        for &params in if wp_full {
-            &presets[1..]
-        } else {
-            &presets[1..2]
-        } {
-            offer(params, &mut dc_entropy, scratch);
-        }
-        if wp_full
-            || (wp_effort.dc_wp_fit_on_win
-                && dc_entropy.wp_params != crate::weighted_predictor::WpParams::DEFAULT)
-        {
-            let fitted =
-                super::dc_entropy::fit_dc_wp_params(ctx, scratch, &dc_datas, dc_entropy.wp_params);
-            if fitted != dc_entropy.wp_params {
-                offer(fitted, &mut dc_entropy, scratch);
-            }
-        }
-    }
+    let mut dc_entropy = super::dc_entropy::race_dc_wp_params(
+        ctx,
+        scratch,
+        &dc_datas,
+        dim.num_dc_groups,
+        epf_sharpness,
+        use_dc_frame,
+        distance,
+        dc_entropy,
+    );
     // Refit: the chroma DC rounding priced by the written tree instead of
     // the frozen static contexts, then re-tokenized under the same tree.
     if ctx.coding.is_xyb()
@@ -2340,60 +2273,26 @@ fn encode_frame_core_inner(
     let dc_sections = ctx
         .thread_pool
         .steal_map(scratch, dc_datas.len(), |i, _scratch| {
-            let dc_data = &dc_datas[i];
-            let mut w = BitWriter::new();
-            // With a DC frame, the group carries no DC stream.
-            if !use_dc_frame {
-                w.write(2, 0); // extra_dc_precision
-                w.write(1, 1); // use_global_tree
-                crate::weighted_predictor::write_wp_header(dc_wp_params, &mut w);
-                w.write(2, 0); // no transforms
-                if dc_code.use_prefix_code {
-                    for t in &dc_tokens_per_group[i] {
-                        write_token(*t, &dc_code, &mut w);
-                    }
-                } else {
-                    crate::entropy::write_ans_tokens(
-                        &dc_tokens_per_group[i],
-                        dc_code.context_map,
-                        dc_code.ans_symbols,
-                        dc_code.ans_reverse_maps,
-                        dc_code.hybrid_uint_configs,
-                        &mut w,
-                    );
-                }
-            }
-            // Keep the metadata suffix separate until the extra-channel
-            // representation is selected using final section sizes.
-            let prefix = w;
-            let mut w = BitWriter::new();
-            let num_blocks = dc_data.ac_strategy.xsize() * dc_data.ac_strategy.ysize();
-            let num_ac_blocks = dc_data.ac_strategy.count_first_blocks();
-            let nb_bits = if num_blocks <= 1 {
-                0
-            } else {
-                32 - (num_blocks as u32).leading_zeros() as usize
-                    - if num_blocks.is_power_of_two() { 1 } else { 0 }
-            };
-            if nb_bits != 0 {
-                w.write(nb_bits, (num_ac_blocks - 1) as u64);
-            }
-            w.write(4, 3);
-            if dc_code.use_prefix_code {
-                for t in &meta_tokens_per_group[i] {
-                    write_token(*t, &dc_code, &mut w);
-                }
-            } else {
-                crate::entropy::write_ans_tokens(
+            if use_dc_frame {
+                // With a DC frame, the group carries no DC stream; only
+                // the metadata suffix is written.
+                let (_, suffix) = super::dc_entropy::write_dc_section(
+                    &dc_datas[i],
+                    &[],
                     &meta_tokens_per_group[i],
-                    dc_code.context_map,
-                    dc_code.ans_symbols,
-                    dc_code.ans_reverse_maps,
-                    dc_code.hybrid_uint_configs,
-                    &mut w,
+                    &dc_code,
+                    dc_wp_params,
                 );
+                (BitWriter::new(), suffix)
+            } else {
+                super::dc_entropy::write_dc_section(
+                    &dc_datas[i],
+                    &dc_tokens_per_group[i],
+                    &meta_tokens_per_group[i],
+                    &dc_code,
+                    dc_wp_params,
+                )
             }
-            (prefix, w)
         });
     let mut dc_suffixes = Vec::with_capacity(dc_sections.len());
     for (i, (prefix, suffix)) in dc_sections.into_iter().enumerate() {

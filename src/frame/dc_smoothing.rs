@@ -439,6 +439,156 @@ pub(super) fn flatten_chroma_dc(
     Ok(())
 }
 
+/// Source block means of one block row, computed exactly as
+/// [`flatten_chroma_dc`] computes its `means` rows (edge-replicated
+/// partial blocks included). `opsin` may be a band slab holding the
+/// row's pixels.
+pub(super) fn block_means_row(opsin: &Image3F, c: usize, by: usize, row: &mut [f32]) {
+    row.fill(0.0);
+    for dy in 0..K_BLOCK_DIM {
+        let src = opsin.plane_row(c, (by * K_BLOCK_DIM + dy).min(opsin.ysize() - 1));
+        let (chunks, tail) = src.as_chunks::<K_BLOCK_DIM>();
+        for (m, chunk) in row.iter_mut().zip(chunks) {
+            *m += sum8(chunk);
+        }
+        if chunks.len() < row.len() {
+            // A partial last block: repeat its last sample.
+            let last = *src.last().unwrap_or(&0.0);
+            let partial = tail.iter().sum::<f32>() + last * (K_BLOCK_DIM - tail.len()) as f32;
+            row[chunks.len()] += partial;
+        }
+    }
+    row.iter_mut().for_each(|m| *m *= 1.0 / 64.0);
+}
+
+/// [`flatten_chroma_dc`] for block rows `rows` only, reading source
+/// means from a band slab that also holds the neighboring block rows.
+/// The chunked encoder runs this per band; `compensate_b` is off at
+/// its tiers (no chroma DC squeeze), so the B target is uncompensated.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn flatten_chroma_dc_band(
+    opsin: &Image3F,
+    dim: &ImageDim,
+    dc_datas: &mut [DcGroupData],
+    distp: &DistanceParams,
+    ytob_dc: i32,
+    cfl: crate::color_correlation::CflFrame,
+    rows: std::ops::Range<usize>,
+) -> Result<(), EncodeError> {
+    const DC_GROUP_BLOCKS: usize = K_DC_GROUP_DIM / K_BLOCK_DIM;
+    let (w, h) = (dim.xsize_blocks, dim.ysize_blocks);
+    if w < 3 || h < 3 {
+        return Ok(());
+    }
+    let steps: [f32; 3] = std::array::from_fn(|c| {
+        distp.dc_step[c] / (crate::quant_weights::INV_DC_QUANT[c] * distp.scale_dc)
+    });
+    let cfl_factors = [
+        crate::color_correlation::dc_cfl_factor_x(distp.dc_step, cfl.base_x),
+        0.0,
+        crate::color_correlation::dc_cfl_factor(distp.dc_step, ytob_dc, cfl),
+    ];
+    let mut means = try_vec![0.0f32; 3 * w]?;
+    let mut col_sum = try_vec![0.0f32; w]?;
+    let mut col_sq = try_vec![0.0f32; w]?;
+    for c in [0, 2] {
+        let max_var = (FLAT_DC_SPREAD * steps[c]) * (FLAT_DC_SPREAD * steps[c]);
+        let inv_step = steps[c].recip();
+        for by in rows.clone() {
+            if by == 0 || by + 1 >= h {
+                continue;
+            }
+            for (i, row) in means.chunks_exact_mut(w).enumerate() {
+                block_means_row(opsin, c, by + i - 1, row);
+            }
+            for (bx, (s, q)) in col_sum.iter_mut().zip(col_sq.iter_mut()).enumerate() {
+                let (a, b, d) = (means[bx], means[w + bx], means[2 * w + bx]);
+                *s = a + b + d;
+                *q = a * a + b * b + d * d;
+            }
+            let (gy, ly) = (by / DC_GROUP_BLOCKS, by % DC_GROUP_BLOCKS);
+            for bx in 1..w - 1 {
+                let sum = col_sum[bx - 1] + col_sum[bx] + col_sum[bx + 1];
+                let sq = col_sq[bx - 1] + col_sq[bx] + col_sq[bx + 1];
+                let mean = sum * (1.0 / 9.0);
+                if sq * (1.0 / 9.0) - mean * mean >= max_var {
+                    continue;
+                }
+                let (gx, lx) = (bx / DC_GROUP_BLOCKS, bx % DC_GROUP_BLOCKS);
+                let dc = &mut dc_datas[gy * dim.xsize_dc_groups + gx];
+                let yq = dc.quant_dc.plane_row(1, ly)[lx];
+                let target = fmla(mean, inv_step, -f32::from(yq) * cfl_factors[c]);
+                dc.quant_dc.plane_row_mut(c, ly)[lx] = target.fast_round() as i16;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Luma block means of one block row with [`score_rows`]' exact
+/// summation (per-row `sum8`, then the balanced `sum8` of rows), for
+/// [`score_rows_means`]. Interior blocks only are judged, and those
+/// are always full 8x8; the edge blocks are filled the same way.
+pub(super) fn y_block_means_row(opsin: &Image3F, by: usize, row: &mut [f32]) {
+    let rows: [&[f32]; K_BLOCK_DIM] = std::array::from_fn(|dy| {
+        opsin.plane_row(1, (by * K_BLOCK_DIM + dy).min(opsin.ysize() - 1))
+    });
+    for (bx, m) in row.iter_mut().enumerate() {
+        let sums = rows.map(|src| {
+            let chunk: [f32; K_BLOCK_DIM] =
+                std::array::from_fn(|i| src[(bx * K_BLOCK_DIM + i).min(src.len() - 1)]);
+            sum8(&chunk)
+        });
+        *m = sum8(&sums) * (1.0 / 64.0);
+    }
+}
+
+/// [`score_rows`] against retained luma block means instead of the
+/// source pixels: the target each block is judged against is the same
+/// mean, computed the same way, so the delta is the same sum in row
+/// order. The chunked encoder retains the means (one f32 per block)
+/// rather than re-reading the band for the smoothing decision.
+pub(super) fn score_rows_means(
+    y_means: &crate::image::Plane<f32>,
+    recon: &Image3F,
+    steps: [f32; 3],
+    rows: std::ops::Range<usize>,
+) -> Result<f32, EncodeError> {
+    let n = recon.xsize() - 2;
+    let inv_steps = steps.map(f32::recip);
+    let mut gaps = try_vec![0.5f32; n]?;
+    let mut smoothed = try_vec![0.0f32; n]?;
+    let mut delta = 0.0;
+    for y in rows {
+        gaps.fill(0.5);
+        for c in [0, 2] {
+            for (gap, [up, mid, down]) in gaps.iter_mut().zip(neighborhoods(recon, c, y)) {
+                *gap = gap.max((mid[1] - smooth(up, mid, down)).abs() * inv_steps[c]);
+            }
+        }
+        for ((s, gap), [up, mid, down]) in smoothed
+            .iter_mut()
+            .zip(&mut gaps)
+            .zip(neighborhoods(recon, 1, y))
+        {
+            let sy = smooth(up, mid, down);
+            *gap = gap.max((mid[1] - sy).abs() * inv_steps[1]);
+            *s = mid[1] + (sy - mid[1]) * (3.0 - 4.0 * *gap).max(0.0);
+        }
+        for ((&s, &m), &target) in smoothed
+            .iter()
+            .zip(&recon.plane_row(1, y)[1..n + 1])
+            .zip(&y_means.row(y)[1..n + 1])
+        {
+            if s == m {
+                continue;
+            }
+            delta += (s - m) * ((s - target) + (m - target));
+        }
+    }
+    Ok(delta)
+}
+
 /// Candidate high-band steps of the squeezed chroma DC, in units of the
 /// channel's current DC step.
 static CHROMA_DC_SQUEEZE_HF_STEPS: [f32; 4] = [0.5, 0.75, 1.0, 1.5];

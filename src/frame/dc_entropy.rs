@@ -921,6 +921,97 @@ pub(crate) fn prepare_dc_entropy(
     }
 }
 
+/// The DC streams' weighted-predictor parameter race, shared by the
+/// one-shot and chunked VarDCT encoders: libjxl presets raced on the
+/// complete DC coding (the MA-learned tree is learned once and
+/// re-tokenized under each), then the parameters fitted from the
+/// winning preset on a proxy and priced exactly once. Fast and Medium
+/// race the second preset only, MediumSlow and Slow also fit when it
+/// wins (a fit from the default never paid), ExtraSlow races all four
+/// and always fits. Candidates are evaluated sequentially against the
+/// incumbent; only the winner is retained.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn race_dc_wp_params(
+    ctx: &EncodingContext,
+    scratch: &mut CoderScratch,
+    dc_datas: &[DcGroupData],
+    num_dc_groups: usize,
+    epf_sharpness: i32,
+    use_dc_frame: bool,
+    distance: f32,
+    mut dc_entropy: DcEntropy,
+) -> DcEntropy {
+    /// A weighted-predictor candidate whose estimate under the incumbent's
+    /// code is this much worse (per 10 000) is not coded: on 30 encodes the
+    /// closest candidate that then won sat at +0.8 ‰, the worst miss of the
+    /// estimate against the coded candidate at 4 ‰ on losers only.
+    const DC_WP_SKIP_MARGIN_PER_10K: u64 = 15;
+    let wp_effort = ctx.speed.effort();
+    let wp_full = wp_effort.dc_wp_fit();
+    if (wp_full || wp_effort.dc_wp_race) && !use_dc_frame {
+        let mut best_bits = dc_entropy.bits(num_dc_groups, scratch);
+        let mut offer = |params: crate::weighted_predictor::WpParams,
+                         dc_entropy: &mut DcEntropy,
+                         scratch: &mut CoderScratch| {
+            // Under the MA arm the candidate parameters are priced first
+            // under the incumbent's tree and code.
+            if let Some(dc) = dc_entropy.dc_tokens_with_wp(ctx, scratch, &dc_datas, params) {
+                let estimate =
+                    dc_entropy.bits_with(num_dc_groups, scratch, &dc, params, &dc_entropy.code);
+                if estimate * 10_000 >= best_bits * (10_000 + DC_WP_SKIP_MARGIN_PER_10K) {
+                    return;
+                }
+                if let Some(code) = dc_entropy.warmed_code(ctx, scratch, &dc) {
+                    let bits = dc_entropy.bits_with(num_dc_groups, scratch, &dc, params, &code);
+                    if bits < best_bits {
+                        best_bits = bits;
+                        if let std::borrow::Cow::Owned(dc) = dc {
+                            dc_entropy.dc = dc;
+                        }
+                        dc_entropy.code = code;
+                        dc_entropy.wp_params = params;
+                    }
+                    return;
+                }
+            }
+            let candidate = prepare_dc_entropy(
+                ctx,
+                scratch,
+                &dc_datas,
+                num_dc_groups,
+                epf_sharpness,
+                use_dc_frame,
+                distance,
+                params,
+                dc_entropy.ma_tree.as_ref(),
+            );
+            let bits = candidate.bits(num_dc_groups, scratch);
+            if bits < best_bits {
+                best_bits = bits;
+                *dc_entropy = candidate;
+            }
+        };
+        let presets = &crate::weighted_predictor::WpParams::PRESETS;
+        for &params in if wp_full {
+            &presets[1..]
+        } else {
+            &presets[1..2]
+        } {
+            offer(params, &mut dc_entropy, scratch);
+        }
+        if wp_full
+            || (wp_effort.dc_wp_fit_on_win
+                && dc_entropy.wp_params != crate::weighted_predictor::WpParams::DEFAULT)
+        {
+            let fitted = fit_dc_wp_params(ctx, scratch, &dc_datas, dc_entropy.wp_params);
+            if fitted != dc_entropy.wp_params {
+                offer(fitted, &mut dc_entropy, scratch);
+            }
+        }
+    }
+    dc_entropy
+}
+
 /// Serialize the final global tree and its pixel code. Compare the actual
 /// headers because collapsing a split can reorder the tree and map tokens.
 pub(crate) fn write_dc_tree_and_code<'a>(
@@ -931,6 +1022,27 @@ pub(crate) fn write_dc_tree_and_code<'a>(
     scratch: &mut CoderScratch,
     writer: &mut BitWriter,
 ) {
+    if let Some(leaf_remap) =
+        write_dc_tree_and_code_chunked(tree, code, num_dc_groups, scratch, writer)
+    {
+        // Each old leaf keeps its operation and entropy cluster. Previously
+        // serialized joint extra-channel streams therefore still use the same bits.
+        for token in streams.flatten() {
+            token.context = leaf_remap[token.context as usize];
+        }
+    }
+}
+
+/// [`write_dc_tree_and_code`] without retained token streams: when the
+/// compacted tree wins, returns the leaf remap the caller applies to
+/// each re-tokenized DC/metadata token before writing it.
+pub(crate) fn write_dc_tree_and_code_chunked(
+    tree: &DcTreeChoice,
+    code: &mut OwnedEntropyCode,
+    num_dc_groups: usize,
+    scratch: &mut CoderScratch,
+    writer: &mut BitWriter,
+) -> Option<Vec<u32>> {
     let tokens = tree.tokens(num_dc_groups);
     let candidate = if code.orig_context_map.is_none() {
         super::dc_tokens::compact_tree(&tokens, &code.context_map)
@@ -944,7 +1056,7 @@ pub(crate) fn write_dc_tree_and_code<'a>(
     };
     let Some(candidate) = candidate else {
         write_header(&tokens, &code.as_ref(), writer);
-        return;
+        return None;
     };
     let mut original_header = BitWriter::new();
     let mut compacted_header = BitWriter::new();
@@ -956,17 +1068,65 @@ pub(crate) fn write_dc_tree_and_code<'a>(
     write_header(&candidate.tokens, &compacted_code, &mut compacted_header);
     if compacted_header.bits_written() >= original_header.bits_written() {
         writer.append_bits(&original_header);
-        return;
+        return None;
     }
 
-    // Each old leaf keeps its operation and entropy cluster. Previously
-    // serialized joint extra-channel streams therefore still use the same bits.
-    for token in streams.flatten() {
-        token.context = candidate.leaf_remap[token.context as usize];
-    }
     code.orig_num_contexts = candidate.context_map.len();
     code.context_map = candidate.context_map;
     writer.append_bits(&compacted_header);
+    Some(candidate.leaf_remap)
+}
+
+/// One DC group's section as `(prefix, metadata suffix)`: the DC token
+/// stream under the global tree, then the AC-metadata stream. The
+/// suffix stays separate until extra-channel data is placed between
+/// them (the chunked encoder has none and appends it directly).
+pub(crate) fn write_dc_section(
+    dc_data: &DcGroupData,
+    dc_tokens: &[Token],
+    meta_tokens: &[Token],
+    code: &crate::entropy::EntropyCode,
+    wp_params: WpParams,
+) -> (BitWriter, BitWriter) {
+    let mut w = BitWriter::new();
+    w.write(2, 0); // extra_dc_precision
+    w.write(1, 1); // use_global_tree
+    crate::weighted_predictor::write_wp_header(wp_params, &mut w);
+    w.write(2, 0); // no transforms
+    write_dc_tokens(dc_tokens, code, &mut w);
+    let prefix = w;
+    let mut w = BitWriter::new();
+    let num_blocks = dc_data.ac_strategy.xsize() * dc_data.ac_strategy.ysize();
+    let num_ac_blocks = dc_data.ac_strategy.count_first_blocks();
+    let nb_bits = if num_blocks <= 1 {
+        0
+    } else {
+        32 - (num_blocks as u32).leading_zeros() as usize
+            - if num_blocks.is_power_of_two() { 1 } else { 0 }
+    };
+    if nb_bits != 0 {
+        w.write(nb_bits, (num_ac_blocks - 1) as u64);
+    }
+    w.write(4, 3);
+    write_dc_tokens(meta_tokens, code, &mut w);
+    (prefix, w)
+}
+
+fn write_dc_tokens(tokens: &[Token], code: &crate::entropy::EntropyCode, w: &mut BitWriter) {
+    if code.use_prefix_code {
+        for t in tokens {
+            crate::entropy::write_token(*t, code, w);
+        }
+    } else {
+        crate::entropy::write_ans_tokens(
+            tokens,
+            code.context_map,
+            code.ans_symbols,
+            code.ans_reverse_maps,
+            code.hybrid_uint_configs,
+            w,
+        );
+    }
 }
 
 /// DC-side sample budget of the MA-learned DC arm; larger DC images are

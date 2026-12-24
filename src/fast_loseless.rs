@@ -28,7 +28,7 @@
  */
 #![allow(clippy::explicit_counter_loop)]
 
-use crate::chunked_io::{io_err, write_box, write_jxlp};
+use crate::chunked_io::{io_err, write_box, write_container_preamble, write_jxlp};
 use crate::thread_pool::ThreadPool;
 use crate::{
     ColorSpace, EncodeError, Orientation, Primaries, RenderingIntent, TransferFunction, WhitePoint,
@@ -1260,21 +1260,6 @@ fn fl_pool(w: usize, h: usize, meta: &FlMeta) -> ThreadPool {
 // whole-image planes, so peak memory is bounded by one band of planes
 // plus one band of finished sections instead of the whole image. The
 // price is roughly 2x group-coding work versus one-shot.
-
-fn write_container_preamble<W: std::io::Write>(out: &mut W, level: u8) -> Result<(), EncodeError> {
-    // JXL signature box, ftyp box, jxll level box (as in wrap_jxl_container).
-    out.write_all(&[
-        0, 0, 0, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
-    ])
-    .map_err(io_err)?;
-    out.write_all(&[
-        0, 0, 0, 0x14, b'f', b't', b'y', b'p', b'j', b'x', b'l', b' ', 0, 0, 0, 0, b'j', b'x',
-        b'l', b' ',
-    ])
-    .map_err(io_err)?;
-    out.write_all(&[0, 0, 0, 0x09, b'j', b'x', b'l', b'l', level])
-        .map_err(io_err)
-}
 
 fn write_metadata_boxes<W: std::io::Write>(out: &mut W, meta: &FlMeta) -> Result<(), EncodeError> {
     if let Some(exif) = &meta.exif {

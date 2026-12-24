@@ -11,6 +11,25 @@ pub(crate) fn io_err(e: std::io::Error) -> EncodeError {
     EncodeError::Io(e.to_string())
 }
 
+/// JXL signature box, ftyp box and jxll level box, as in
+/// `wrap_jxl_container`.
+pub(crate) fn write_container_preamble<W: std::io::Write>(
+    out: &mut W,
+    level: u8,
+) -> Result<(), EncodeError> {
+    out.write_all(&[
+        0, 0, 0, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+    ])
+    .map_err(io_err)?;
+    out.write_all(&[
+        0, 0, 0, 0x14, b'f', b't', b'y', b'p', b'j', b'x', b'l', b' ', 0, 0, 0, 0, b'j', b'x',
+        b'l', b' ',
+    ])
+    .map_err(io_err)?;
+    out.write_all(&[0, 0, 0, 0x09, b'j', b'x', b'l', b'l', level])
+        .map_err(io_err)
+}
+
 /// Writes one ISOBMFF box with the given type and payload.
 pub(crate) fn write_box<W: std::io::Write>(
     out: &mut W,
