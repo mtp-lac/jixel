@@ -46,6 +46,7 @@ mod avx;
 mod bilevel_lossy;
 mod bit_writer;
 mod cell_layer;
+mod chunked_io;
 mod clip_continuation;
 mod cmyk;
 mod coder_scratch;
@@ -151,7 +152,8 @@ pub use fast_loseless::{
 pub use gain_map::{GainMap, GainMapPixels};
 pub use iso_gain_map::{GainMapFloats, IsoGainMap};
 pub use jpeg::{
-    BrotliCompression, JpegTranscodeConfig, encode_jpeg_lossless, encode_jpeg_lossless_with_config,
+    BrotliCompression, ChunkedStatistics, JpegTranscodeConfig, encode_jpeg_lossless,
+    encode_jpeg_lossless_chunked, encode_jpeg_lossless_with_config,
 };
 pub use noise::Grain;
 pub use orientation::Orientation;

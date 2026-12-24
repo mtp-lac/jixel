@@ -40,7 +40,11 @@ use crate::bit_writer::BitWriter;
 use crate::coder_scratch::CoderScratch;
 use crate::dc_group_data::DcGroupData;
 use crate::entropy::AnsRefinement;
-use crate::entropy::{Token, pack_signed, write_ans_tokens, write_entropy_code, write_token};
+use crate::entropy::{
+    BandedRefinement, Histogram, HybridUintSamples, PendingJpegEntropyCode, Token,
+    accumulate_context_histograms, accumulate_context_histograms_with, gather_hybrid_samples_into,
+    pack_signed, refine_entropy_bundles_banded, write_ans_tokens, write_entropy_code, write_token,
+};
 use crate::frame::{
     collect_ac_metadata_tokens, collect_dc_tokens_with_gradient, combine_sections,
     combined_sections_size, write_context_tree, write_quant_scales,
@@ -462,13 +466,9 @@ struct JpegCfl {
 }
 
 impl JpegCfl {
-    fn new(
-        jpg: &JpegData,
-        dim: &Dim,
-        ss: &ChannelLayout,
-        pool: &ThreadPool,
-        scratch: &mut CoderScratch,
-    ) -> Option<Self> {
+    /// The scaled quant tables, or `None` when CfL does not apply (not
+    /// 4:4:4, or a quant ratio beyond libjxl's bound).
+    fn scaled_qtable(jpg: &JpegData, ss: &ChannelLayout) -> Option<[[i32; DCT_BLOCK_SIZE]; 3]> {
         if ss.gray || ss.hshift.iter().chain(&ss.vshift).any(|&s| s != 0) {
             return None;
         }
@@ -489,29 +489,81 @@ impl JpegCfl {
                 scaled_qtable[c][i] = ratio as i32;
             }
         }
+        Some(scaled_qtable)
+    }
+
+    fn new(
+        jpg: &JpegData,
+        dim: &Dim,
+        ss: &ChannelLayout,
+        pool: &ThreadPool,
+        scratch: &mut CoderScratch,
+    ) -> Option<Self> {
+        let scaled_qtable = Self::scaled_qtable(jpg, ss)?;
         let xtiles = dim.xsize_blocks.div_ceil(CFL_TILE_DIM_IN_BLOCKS);
         let ytiles = dim.ysize_blocks.div_ceil(CFL_TILE_DIM_IN_BLOCKS);
+        let mut cfl = Self {
+            scaled_qtable,
+            xtiles,
+            maps: [vec![0i8; xtiles * ytiles], vec![0i8; xtiles * ytiles]],
+        };
+        cfl.fit_tiles(jpg, dim, ss, 0, ytiles, pool, scratch);
+        if cfl.maps.iter().all(|m| m.iter().all(|&v| v == 0)) {
+            return None;
+        }
+        Some(cfl)
+    }
+
+    /// An unfitted CfL with zeroed maps, for band-at-a-time fitting.
+    /// `None` when CfL does not apply at all.
+    fn unfitted(jpg: &JpegData, dim: &Dim, ss: &ChannelLayout) -> Option<Self> {
+        let scaled_qtable = Self::scaled_qtable(jpg, ss)?;
+        let xtiles = dim.xsize_blocks.div_ceil(CFL_TILE_DIM_IN_BLOCKS);
+        let ytiles = dim.ysize_blocks.div_ceil(CFL_TILE_DIM_IN_BLOCKS);
+        Some(Self {
+            scaled_qtable,
+            xtiles,
+            maps: [vec![0i8; xtiles * ytiles], vec![0i8; xtiles * ytiles]],
+        })
+    }
+
+    /// Fits tile rows `ty0..ty1` from `jpg`, whose coefficient slabs must
+    /// cover those rows (whole image or the current band).
+    fn fit_tiles(
+        &mut self,
+        jpg: &JpegData,
+        dim: &Dim,
+        ss: &ChannelLayout,
+        ty0: usize,
+        ty1: usize,
+        pool: &ThreadPool,
+        scratch: &mut CoderScratch,
+    ) {
         let luma = ss.luma(jpg);
-        let mut maps = [Vec::new(), Vec::new()];
         for (slot, c) in [0usize, 2].into_iter().enumerate() {
             let chroma = &jpg.components[ss.jpeg_order[c]];
-            let qt = &scaled_qtable[c];
-            let rows = pool.steal_map(scratch, ytiles, |ty, _scratch| {
+            let qt = &self.scaled_qtable[c];
+            let xtiles = self.xtiles;
+            let rows = pool.steal_map(scratch, ty1 - ty0, |i, _scratch| {
+                let ty = ty0 + i;
                 let mut row = vec![0i8; xtiles];
                 for (tx, out) in row.iter_mut().enumerate() {
                     *out = Self::fit_tile(luma, chroma, qt, dim, tx, ty);
                 }
                 row
             });
-            maps[slot] = rows.into_iter().flatten().collect();
+            for (i, row) in rows.into_iter().enumerate() {
+                let at = (ty0 + i) * xtiles;
+                self.maps[slot][at..at + xtiles].copy_from_slice(&row);
+            }
         }
-        if maps.iter().all(|m| m.iter().all(|&v| v == 0)) {
-            return None;
-        }
-        Some(Self {
-            scaled_qtable,
-            xtiles,
-            maps,
+    }
+
+    fn tiles_all_zero(&self, ty0: usize, ty1: usize) -> bool {
+        self.maps.iter().all(|m| {
+            m[ty0 * self.xtiles..ty1 * self.xtiles]
+                .iter()
+                .all(|&v| v == 0)
         })
     }
 
@@ -538,10 +590,8 @@ impl JpegCfl {
         let x1 = dim.xsize_blocks.min(x0 + CFL_TILE_DIM_IN_BLOCKS);
         for by in y0..y1 {
             for bx in x0..x1 {
-                let m = &luma.coeffs[(by * luma.width_in_blocks + bx) * DCT_BLOCK_SIZE..]
-                    [..DCT_BLOCK_SIZE];
-                let s = &chroma.coeffs[(by * chroma.width_in_blocks + bx) * DCT_BLOCK_SIZE..]
-                    [..DCT_BLOCK_SIZE];
+                let m = luma.block(bx, by);
+                let s = chroma.block(bx, by);
                 for k in 1..DCT_BLOCK_SIZE {
                     let scaled_m =
                         f32::from(m[k]) * (1.0 / (1 << CFL_PRECISION) as f32) * qt[k] as f32;
@@ -637,12 +687,11 @@ fn coded_block(
     let Some(comp) = ss.component(jpg, c) else {
         return [0; DCT_BLOCK_SIZE];
     };
-    let src = &comp.coeffs[(by * comp.width_in_blocks + bx) * DCT_BLOCK_SIZE..][..DCT_BLOCK_SIZE];
+    let src = comp.block(bx, by);
     match cfl {
         Some(cfl) if c != 1 => {
             let luma = ss.luma(jpg);
-            let y =
-                &luma.coeffs[(by * luma.width_in_blocks + bx) * DCT_BLOCK_SIZE..][..DCT_BLOCK_SIZE];
+            let y = luma.block(bx, by);
             cfl.residual(c, bx, by, y, src)
         }
         _ => std::array::from_fn(|k| i32::from(src[k])),
@@ -674,24 +723,52 @@ impl BlockCtx {
         qtable: &[i32; 3 * DCT_BLOCK_SIZE],
         flat: bool,
     ) -> Self {
+        let counts = Self::luma_dc_counts(jpg, dim, ss, 0, dim.ysize_blocks);
+        let total = dim.xsize_blocks * dim.ysize_blocks;
+        Self::luma_quantiles_from_counts(&counts, total, total, ss, qtable, flat)
+    }
+
+    /// Luma DC histogram over block rows `by0..by1` of `jpg` (whole image
+    /// or a band slab covering those rows).
+    fn luma_dc_counts(
+        jpg: &JpegData,
+        dim: &Dim,
+        ss: &ChannelLayout,
+        by0: usize,
+        by1: usize,
+    ) -> Vec<u32> {
         let luma = ss.luma(jpg);
         let mut counts = vec![0u32; 2048];
-        for by in 0..dim.ysize_blocks {
+        for by in by0..by1 {
             for bx in 0..dim.xsize_blocks {
                 // As coded: the decoder buckets the DC image's values.
-                let dc = luma.coeffs[(by * luma.width_in_blocks + bx) * DCT_BLOCK_SIZE]
-                    + ss.dc_offset[1];
+                let dc = luma.block_dc(bx, by) + ss.dc_offset[1];
                 counts[(i32::from(dc) + 1024).clamp(0, 2047) as usize] += 1;
             }
         }
-        let total = dim.xsize_blocks * dim.ysize_blocks;
+        counts
+    }
+
+    /// Thresholds from a luma DC histogram. `counts_total` is the number
+    /// of blocks the histogram covers (the quantile cuts divide it);
+    /// `image_total` is the whole image's block count (it sets how many
+    /// thresholds there are).
+    fn luma_quantiles_from_counts(
+        counts: &[u32],
+        counts_total: usize,
+        image_total: usize,
+        ss: &ChannelLayout,
+        qtable: &[i32; 3 * DCT_BLOCK_SIZE],
+        flat: bool,
+    ) -> Self {
+        let total = counts_total;
         let ceil_log2 = |v: usize| v.max(1).next_power_of_two().trailing_zeros() as i32;
         // More buckets for larger and higher-quality images.
         let qsum: i32 = qtable[1..6].iter().sum();
         let num_thresholds = if flat {
             0
         } else {
-            (ceil_log2(total) - ceil_log2(qsum.max(1) as usize) - 7).clamp(1, 7)
+            (ceil_log2(image_total) - ceil_log2(qsum.max(1) as usize) - 7).clamp(1, 7)
         };
         let mut luma_thresholds = Vec::new();
         let mut cumsum = 0usize;
@@ -1083,6 +1160,25 @@ impl Effort {
         }
     }
 
+    /// The chunked encoder's effort: same clustering/refinement knobs
+    /// (refinement runs over re-tokenized bands), but every race that
+    /// needs whole-image tokens is dropped — fixed DC tree, default
+    /// weighted-predictor preset, no context-map optimization or
+    /// smoothing, custom coefficient order always kept.
+    fn chunked(speed: Speed) -> Self {
+        Self {
+            try_natural_order: false,
+            natural_order_tokens: 0,
+            learned_dc_tree: false,
+            ma_dc_tree: None,
+            dc_wp_race: false,
+            dc_wp_proxy_pick: false,
+            optimized_ctx_map: false,
+            smooth_map_tokens: 0,
+            ..Self::new(speed)
+        }
+    }
+
     /// The AC refinement: a small stream's clustering already is the
     /// reclustering proposal.
     fn ac_refinement(&self, small: bool) -> Option<AnsRefinement> {
@@ -1093,6 +1189,174 @@ impl Effort {
             other => other,
         }
     }
+}
+
+/// Quantization tables in JXL orientation, and the DC quant per channel.
+fn quant_tables(jpg: &JpegData, ss: &ChannelLayout) -> ([i32; 3 * DCT_BLOCK_SIZE], [f32; 3]) {
+    let mut qtable = [0i32; 3 * DCT_BLOCK_SIZE];
+    let mut dc_quant = [0f32; 3];
+    for c in 0..3usize {
+        let comp = &jpg.components[ss.jpeg_order[c]];
+        let q = &jpg.quant[comp.quant_idx as usize].values;
+        for (y, src) in q.as_chunks::<8>().0.iter().take(8).enumerate() {
+            for (x, &src) in src.iter().enumerate() {
+                // JXL transposes the DCT relative to JPEG.
+                qtable[c * DCT_BLOCK_SIZE + x * 8 + y] = src;
+            }
+        }
+        dc_quant[c] = q[0] as f32 / (255.0 * 8.0);
+    }
+    (qtable, dc_quant)
+}
+
+/// One DC group's DC planes and CfL maps, read from `jpg` (whole image or
+/// a band slab covering the group).
+fn build_dc_group(
+    jpg: &JpegData,
+    dim: &Dim,
+    ss: &ChannelLayout,
+    cfl: Option<&JpegCfl>,
+    gx: usize,
+    gy: usize,
+) -> Result<DcGroupData, EncodeError> {
+    let bx0 = gx * DC_GROUP_DIM_IN_BLOCKS;
+    let by0 = gy * DC_GROUP_DIM_IN_BLOCKS;
+    let bw = DC_GROUP_DIM_IN_BLOCKS.min(dim.xsize_blocks - bx0);
+    let bh = DC_GROUP_DIM_IN_BLOCKS.min(dim.ysize_blocks - by0);
+    let mut data = DcGroupData::new(bw, bh)?;
+    // Each DC plane is the luma grid scaled by its own shift.
+    let sizes = [0usize, 1, 2].map(|c| (bw >> ss.hshift[c], bh >> ss.vshift[c]));
+    data.quant_dc = crate::image::Image3S::try_new_per_plane(sizes)?;
+    for c in 0..3usize {
+        let (cw, ch) = sizes[c];
+        let Some(comp) = ss.component(jpg, c) else {
+            for y in 0..ch {
+                data.quant_dc.plane_row_mut(c, y)[..cw].fill(0);
+            }
+            continue;
+        };
+        for y in 0..ch {
+            let row = data.quant_dc.plane_row_mut(c, y);
+            for (x, dst) in row[..cw].iter_mut().enumerate() {
+                *dst = comp.block_dc((bx0 >> ss.hshift[c]) + x, (by0 >> ss.vshift[c]) + y)
+                    + ss.dc_offset[c];
+            }
+        }
+    }
+    if let Some(cfl) = cfl {
+        let (tx0, ty0) = (bx0 / CFL_TILE_DIM_IN_BLOCKS, by0 / CFL_TILE_DIM_IN_BLOCKS);
+        for (slot, map) in [&mut data.ytox_map, &mut data.ytob_map]
+            .into_iter()
+            .enumerate()
+        {
+            for ty in 0..map.ysize() {
+                let src = &cfl.maps[slot][(ty0 + ty) * cfl.xtiles + tx0..];
+                let row = map.row_mut(ty);
+                let n = row.len();
+                row.copy_from_slice(&src[..n]);
+            }
+        }
+    }
+    Ok(data)
+}
+
+/// DC + metadata token streams of one DC group under the fixed tree and
+/// the given weighted-predictor parameters.
+fn collect_dc_group_tokens(
+    data: &DcGroupData,
+    wp_params: crate::weighted_predictor::WpParams,
+) -> (Vec<Token>, Vec<Token>) {
+    let mut props = Vec::new();
+    let (dc, _gradient) = collect_dc_tokens_with_gradient(
+        data,
+        &crate::frame::DC_PREDICTOR_WEIGHTED,
+        &mut props,
+        false,
+        false,
+        wp_params,
+    );
+    // epf_iters = 0 here, so the sharpness id is decoder-ignored; any
+    // distance >= 5 keeps the stream at the historical constant 4.
+    let meta = collect_ac_metadata_tokens(
+        data,
+        &mut props,
+        crate::frame::epf_sharpness_id(100.0, false),
+        false,
+    );
+    (dc, meta)
+}
+
+/// The plan-independent head of LfGlobal: DC quant, block contexts and
+/// color correlation.
+fn write_dc_global_common(
+    dc_quant: [f32; 3],
+    bctx: &BlockCtx,
+    scratch: &mut CoderScratch,
+) -> Result<BitWriter, EncodeError> {
+    let mut global = BitWriter::new();
+    write_dc_quant(&mut global, dc_quant).map_err(|e| EncodeError::Jpeg(e.to_string()))?;
+    write_quant_scales(65536, 1, &mut global);
+    bctx.write(scratch, &mut global);
+    write_color_correlation(&mut global);
+    Ok(global)
+}
+
+/// The LfGlobal section: the common head, the DC context tree (static
+/// when `tree_tokens` is `None`) and the DC entropy code header.
+fn write_lf_global(
+    common_global: &BitWriter,
+    tree_tokens: Option<&[Token]>,
+    num_dc_groups: usize,
+    code: &crate::entropy::OwnedEntropyCode,
+    scratch: &mut CoderScratch,
+) -> BitWriter {
+    let mut global = common_global.clone();
+    match tree_tokens {
+        Some(tokens) => {
+            crate::frame::write_tree_tokens(tokens, &mut scratch.huffman_pool, &mut global)
+        }
+        None => write_context_tree(
+            num_dc_groups,
+            &crate::frame::DC_PREDICTOR_WEIGHTED,
+            &mut scratch.huffman_pool,
+            &mut global,
+        ),
+    }
+    global.write(1, 0); // no lz77 for the DC histograms
+    write_entropy_code(&code.as_ref(), &mut scratch.huffman_pool, &mut global);
+    global
+}
+
+/// One DC group section.
+fn write_dc_section(
+    data: &DcGroupData,
+    dc: &[Token],
+    meta: &[Token],
+    code: &crate::entropy::OwnedEntropyCode,
+    wp_params: crate::weighted_predictor::WpParams,
+) -> BitWriter {
+    let code = code.as_ref();
+    let mut section = BitWriter::new();
+    section.write(2, 0); // extra_dc_precision = 0
+    section.write(1, 1); // global tree
+    crate::weighted_predictor::write_wp_header(wp_params, &mut section);
+    section.write(2, 0); // no transforms
+    emit_tokens(dc, &code, &mut section);
+
+    let num_blocks = data.ac_strategy.xsize() * data.ac_strategy.ysize();
+    let nb_bits = if num_blocks <= 1 {
+        0
+    } else {
+        usize::BITS as usize
+            - num_blocks.leading_zeros() as usize
+            - usize::from(num_blocks.is_power_of_two())
+    };
+    if nb_bits != 0 {
+        section.write(nb_bits, (num_blocks - 1) as u64);
+    }
+    section.write(4, 3);
+    emit_tokens(meta, &code, &mut section);
+    section
 }
 
 /// Encodes `jpg` as a complete JXL codestream.
@@ -1121,69 +1385,21 @@ fn encode_jpeg_codestream_with_pool(
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
 ) -> Result<Vec<u8>, EncodeError> {
-    // Quantization tables, transposed into JXL's orientation
-    let mut qtable = [0i32; 3 * DCT_BLOCK_SIZE];
-    let mut dc_quant = [0f32; 3];
-    for c in 0..3usize {
-        let comp = &jpg.components[ss.jpeg_order[c]];
-        let q = &jpg.quant[comp.quant_idx as usize].values;
-        for (y, src) in q.as_chunks::<8>().0.iter().take(8).enumerate() {
-            for (x, &src) in src.iter().enumerate() {
-                // JXL transposes the DCT relative to JPEG.
-                qtable[c * DCT_BLOCK_SIZE + x * 8 + y] = src;
-            }
-        }
-        dc_quant[c] = q[0] as f32 / (255.0 * 8.0);
-    }
+    let (qtable, dc_quant) = quant_tables(jpg, ss);
 
     let effort = Effort::new(speed);
     let cfl = JpegCfl::new(jpg, dim, ss, pool, scratch);
 
     // DC planes. Each DC group reads a disjoint slab of coefficients.
     let dc_datas = pool.steal_map(scratch, dim.num_dc_groups, |g, _scratch| {
-        let gx = g % dim.xsize_dc_groups;
-        let gy = g / dim.xsize_dc_groups;
-        let bx0 = gx * DC_GROUP_DIM_IN_BLOCKS;
-        let by0 = gy * DC_GROUP_DIM_IN_BLOCKS;
-        let bw = DC_GROUP_DIM_IN_BLOCKS.min(dim.xsize_blocks - bx0);
-        let bh = DC_GROUP_DIM_IN_BLOCKS.min(dim.ysize_blocks - by0);
-        let mut data = DcGroupData::new(bw, bh)?;
-        // Each DC plane is the luma grid scaled by its own shift.
-        let sizes = [0usize, 1, 2].map(|c| (bw >> ss.hshift[c], bh >> ss.vshift[c]));
-        data.quant_dc = crate::image::Image3S::try_new_per_plane(sizes)?;
-        for c in 0..3usize {
-            let (cw, ch) = sizes[c];
-            let Some(comp) = ss.component(jpg, c) else {
-                for y in 0..ch {
-                    data.quant_dc.plane_row_mut(c, y)[..cw].fill(0);
-                }
-                continue;
-            };
-            for y in 0..ch {
-                let row = data.quant_dc.plane_row_mut(c, y);
-                for (x, dst) in row[..cw].iter_mut().enumerate() {
-                    let block = ((by0 >> ss.vshift[c]) + y) * comp.width_in_blocks
-                        + (bx0 >> ss.hshift[c])
-                        + x;
-                    *dst = comp.coeffs[block * DCT_BLOCK_SIZE] + ss.dc_offset[c];
-                }
-            }
-        }
-        if let Some(cfl) = &cfl {
-            let (tx0, ty0) = (bx0 / CFL_TILE_DIM_IN_BLOCKS, by0 / CFL_TILE_DIM_IN_BLOCKS);
-            for (slot, map) in [&mut data.ytox_map, &mut data.ytob_map]
-                .into_iter()
-                .enumerate()
-            {
-                for ty in 0..map.ysize() {
-                    let src = &cfl.maps[slot][(ty0 + ty) * cfl.xtiles + tx0..];
-                    let row = map.row_mut(ty);
-                    let n = row.len();
-                    row.copy_from_slice(&src[..n]);
-                }
-            }
-        }
-        Ok::<_, EncodeError>(data)
+        build_dc_group(
+            jpg,
+            dim,
+            ss,
+            cfl.as_ref(),
+            g % dim.xsize_dc_groups,
+            g / dim.xsize_dc_groups,
+        )
     });
     let dc_datas: Vec<DcGroupData> = dc_datas.into_iter().collect::<Result<_, _>>()?;
 
@@ -1448,7 +1664,7 @@ fn encode_jpeg_codestream_with_pool(
         }
         s
     };
-    let orders = compute_coeff_orders(jpg, dim, ss, cfl.as_ref());
+    let orders = compute_coeff_orders(jpg, dim, ss, cfl.as_ref(), pool, scratch);
     let custom_scan = orders
         .iter()
         .any(|o| !coeff_order::is_identity(o))
@@ -1563,14 +1779,7 @@ fn encode_jpeg_codestream_with_pool(
 
     // Sections. Each is an independent BitWriter, so the per-group ones can be
     // filled in parallel and stitched together afterward.
-    let mut dc_global = BitWriter::new();
-    {
-        let w = &mut dc_global;
-        write_dc_quant(w, dc_quant).map_err(|e| EncodeError::Jpeg(e.to_string()))?;
-        write_quant_scales(65536, 1, w);
-        bctx.write(scratch, w);
-        write_color_correlation(w);
-    }
+    let dc_global = write_dc_global_common(dc_quant, &bctx, scratch)?;
     let mut dc_section_candidates = Vec::with_capacity(2 * dc_candidates.len());
     for plan in dc_candidates.into_iter().flatten() {
         dc_section_candidates.push(plan.write_sections(&dc_global, &dc_datas, pool, scratch));
@@ -1633,44 +1842,21 @@ impl DcPlan {
         pool: &ThreadPool,
         scratch: &mut CoderScratch,
     ) -> Vec<BitWriter> {
-        let mut global = common_global.clone();
-        match &self.tree_tokens {
-            Some(tokens) => {
-                crate::frame::write_tree_tokens(tokens, &mut scratch.huffman_pool, &mut global)
-            }
-            None => write_context_tree(
-                dc_datas.len(),
-                &crate::frame::DC_PREDICTOR_WEIGHTED,
-                &mut scratch.huffman_pool,
-                &mut global,
-            ),
-        }
-        global.write(1, 0); // no lz77 for the DC histograms
-        let code = self.code.as_ref();
-        write_entropy_code(&code, &mut scratch.huffman_pool, &mut global);
+        let global = write_lf_global(
+            common_global,
+            self.tree_tokens.as_deref(),
+            dc_datas.len(),
+            &self.code,
+            scratch,
+        );
         let groups = pool.steal_map(scratch, dc_datas.len(), |i, _scratch| {
-            let data = &dc_datas[i];
-            let mut section = BitWriter::new();
-            section.write(2, 0); // extra_dc_precision = 0
-            section.write(1, 1); // global tree
-            crate::weighted_predictor::write_wp_header(self.wp_params, &mut section);
-            section.write(2, 0); // no transforms
-            emit_tokens(&self.dc[i], &code, &mut section);
-
-            let num_blocks = data.ac_strategy.xsize() * data.ac_strategy.ysize();
-            let nb_bits = if num_blocks <= 1 {
-                0
-            } else {
-                usize::BITS as usize
-                    - num_blocks.leading_zeros() as usize
-                    - usize::from(num_blocks.is_power_of_two())
-            };
-            if nb_bits != 0 {
-                section.write(nb_bits, (num_blocks - 1) as u64);
-            }
-            section.write(4, 3);
-            emit_tokens(&self.meta[i], &code, &mut section);
-            section
+            write_dc_section(
+                &dc_datas[i],
+                &self.dc[i],
+                &self.meta[i],
+                &self.code,
+                self.wp_params,
+            )
         });
         let mut sections = Vec::with_capacity(1 + groups.len());
         sections.push(global);
@@ -1864,6 +2050,25 @@ fn finish_ac_plan(
         );
     }
 
+    let global = write_ac_global(dim, qtable, perm.as_deref(), &code, scratch);
+
+    AcPlan {
+        global,
+        tokens,
+        code,
+        small,
+    }
+}
+
+/// The HfGlobal section: dequant matrices, coefficient-order
+/// permutation and the AC entropy code header.
+fn write_ac_global(
+    dim: &Dim,
+    qtable: &[i32; 3 * DCT_BLOCK_SIZE],
+    perm: Option<&[Token]>,
+    code: &crate::entropy::OwnedEntropyCode,
+    scratch: &mut CoderScratch,
+) -> BitWriter {
     let mut global = BitWriter::new();
     {
         let w = &mut global;
@@ -1900,13 +2105,7 @@ fn finish_ac_plan(
         w.write(1, 0); // no lz77
         write_entropy_code(&code.as_ref(), &mut scratch.huffman_pool, w);
     }
-
-    AcPlan {
-        global,
-        tokens,
-        code,
-        small,
-    }
+    global
 }
 
 /// Derives the per-channel DCT8 coefficient order from non-zero statistics.
@@ -1915,7 +2114,40 @@ fn compute_coeff_orders(
     dim: &Dim,
     ss: &ChannelLayout,
     cfl: Option<&JpegCfl>,
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
 ) -> [[u8; DCT_BLOCK_SIZE]; 3] {
+    let mut tallies = [[0u64; DCT_BLOCK_SIZE]; 3];
+    coeff_order_tallies(
+        jpg,
+        dim,
+        ss,
+        cfl,
+        0,
+        dim.ysize_blocks,
+        &mut tallies,
+        pool,
+        scratch,
+    );
+    orders_from_tallies(&tallies, dim, ss, dim.ysize_blocks)
+}
+
+/// Adds the non-zero tallies of luma block rows `by0..by1` to `tallies`
+/// (the chunked encoder accumulates them band by band); `jpg`'s slabs
+/// must cover those rows. Band boundaries are multiples of 256 block
+/// rows, so the per-channel row ranges partition each channel exactly.
+#[allow(clippy::too_many_arguments)]
+fn coeff_order_tallies(
+    jpg: &JpegData,
+    dim: &Dim,
+    ss: &ChannelLayout,
+    cfl: Option<&JpegCfl>,
+    by0: usize,
+    by1: usize,
+    tallies: &mut [[u64; DCT_BLOCK_SIZE]; 3],
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) {
     // Slot -> source coefficient index: the natural slot's transposed-raster
     // position mapped back into the JPEG block's own raster layout.
     let mut slot_to_src = [0usize; DCT_BLOCK_SIZE];
@@ -1924,15 +2156,21 @@ fn compute_coeff_orders(
         *s = (r & 7) * 8 + (r >> 3);
     }
 
-    let mut orders: [[u8; DCT_BLOCK_SIZE]; 3] = [std::array::from_fn(|k| k as u8); 3];
     for c in 0..3usize {
         if ss.component(jpg, c).is_none() {
             continue;
         }
         let cbw = dim.xsize_blocks >> ss.hshift[c];
         let cbh = dim.ysize_blocks >> ss.vshift[c];
-        let mut nonzero = [0u64; DCT_BLOCK_SIZE];
-        for by in 0..cbh {
+        let (cy0, cy1) = (
+            by0 >> ss.vshift[c],
+            by1.div_ceil(1 << ss.vshift[c]).min(cbh),
+        );
+        // Integer tallies sum in any order, so row partials keep the
+        // orders independent of the thread count.
+        let partial = pool.steal_map(scratch, cy1 - cy0, |i, _scratch| {
+            let by = cy0 + i;
+            let mut nonzero = [0u64; DCT_BLOCK_SIZE];
             for bx in 0..cbw {
                 let coeffs = coded_block(jpg, ss, cfl, c, bx, by);
                 for slot in 1..DCT_BLOCK_SIZE {
@@ -1941,8 +2179,33 @@ fn compute_coeff_orders(
                     }
                 }
             }
+            nonzero
+        });
+        for row in &partial {
+            for (total, &n) in tallies[c].iter_mut().zip(row) {
+                *total += n;
+            }
         }
-        orders[c] = coeff_order::compute_order(&nonzero, (cbw * cbh) as u64, 1);
+    }
+}
+
+/// Orders from non-zero tallies over luma block rows `0..tallied_rows`
+/// (the whole image, or the chunked encoder's first band); the block
+/// count normalizing each channel's tallies covers the same rows.
+fn orders_from_tallies(
+    tallies: &[[u64; DCT_BLOCK_SIZE]; 3],
+    dim: &Dim,
+    ss: &ChannelLayout,
+    tallied_rows: usize,
+) -> [[u8; DCT_BLOCK_SIZE]; 3] {
+    let mut orders: [[u8; DCT_BLOCK_SIZE]; 3] = [std::array::from_fn(|k| k as u8); 3];
+    for c in 0..3usize {
+        if !ss.gray || c == 1 {
+            let cbw = dim.xsize_blocks >> ss.hshift[c];
+            let cbh = dim.ysize_blocks >> ss.vshift[c];
+            let rows = tallied_rows.div_ceil(1 << ss.vshift[c]).min(cbh);
+            orders[c] = coeff_order::compute_order(&tallies[c], (cbw * rows) as u64, 1);
+        }
     }
     orders
 }
@@ -2077,8 +2340,7 @@ fn visit_group_blocks(
 fn block_dcs(jpg: &JpegData, ss: &ChannelLayout, bx: usize, by: usize) -> [i32; 3] {
     std::array::from_fn(|p| {
         ss.component(jpg, p).map_or(0, |comp| {
-            let block = (by >> ss.vshift[p]) * comp.width_in_blocks + (bx >> ss.hshift[p]);
-            i32::from(comp.coeffs[block * DCT_BLOCK_SIZE] + ss.dc_offset[p])
+            i32::from(comp.block_dc(bx >> ss.hshift[p], by >> ss.vshift[p]) + ss.dc_offset[p])
         })
     })
 }
@@ -2256,4 +2518,778 @@ mod tests {
         assert_eq!(bctx.context(0, dc), (12 + 11) % 16);
         assert_eq!(bctx.context(2, dc), (24 + 11) % 16);
     }
+}
+
+// ---- Chunked (band-streamed) JPEG transcoding ----
+//
+// The codestream is produced section by section in bands of DC-group
+// rows. Frame globals follow `ChunkedStatistics`: exact whole-image
+// statistics collected over band passes, as the one-shot encoder
+// computes them (CfL tile fits with maps retained, enabled iff any
+// tile is nonzero; block-context thresholds from the whole-image
+// luma DC histogram; coefficient orders from whole-image non-zero
+// tallies; DC/AC entropy codes clustered from exact token histograms
+// with per-cluster hybrid-uint config selection from sampled token
+// values), or the same globals frozen from the first band (CfL tile
+// fits still continue band by band in the sizing pass; symbol counts
+// floored so later tokens stay codable). Single-band images take the
+// exact path in both modes and produce identical output. Only the
+// whole-image races are dropped (see `Effort::chunked`). The input
+// slice is caller-owned and the scan is re-decoded per pass: exact
+// mode runs statistics, token histograms, config samples, a
+// histogram recount when a selected config is non-default,
+// refinement pricing walks, section sizing (encode every section,
+// discard the bytes, so the TOC can precede the sections), then DC
+// emission and AC emission — about nine scan decodes at Fast;
+// first-band mode decodes the first band once for statistics, then
+// sizing, DC emission and AC emission. Peak memory is one band of
+// coefficient slabs plus one band of tokens/sections, the CfL maps,
+// the token histograms and the two global sections, independent of
+// image height. The coefficients coded are exactly the JPEG's, so
+// decoded pixels match the one-shot transcode; only entropy-coding
+// choices differ.
+
+use super::parse::BandDecoder;
+
+/// A chunked transcode after the statistics and sizing passes: the
+/// header/TOC/global chunks are final, section sizes are known, and the
+/// DC and AC sections can be emitted band by band. JPEG reconstruction
+/// bookkeeping from the sizing pass is exposed for the `jbrd` box, which
+/// must precede the codestream chunks.
+pub(crate) struct ChunkedJpeg<'a> {
+    header: Vec<u8>,
+    toc: Vec<u8>,
+    lf_global: Vec<u8>,
+    hf_global: Vec<u8>,
+    /// The whole frame as one section, when it has a single AC group
+    /// (the one-shot combine concatenates the four sections bitwise).
+    single_section: Option<Vec<u8>>,
+    pub(crate) padding_bits: Vec<u8>,
+    pub(crate) has_zero_padding_bit: bool,
+    // Emission state.
+    jpg: JpegData,
+    ss: ChannelLayout,
+    dim: Dim,
+    bctx: BlockCtx,
+    cfl: Option<JpegCfl>,
+    dc_code: crate::entropy::OwnedEntropyCode,
+    ac_code: crate::entropy::OwnedEntropyCode,
+    scan: [[u8; DCT_BLOCK_SIZE]; 3],
+    band_block_rows: usize,
+    pool: ThreadPool,
+    scratch: Box<CoderScratch>,
+    make_decoder: Box<dyn FnMut() -> BandDecoder<'a> + 'a>,
+}
+
+impl ChunkedJpeg<'_> {
+    pub(crate) fn header(&self) -> &[u8] {
+        &self.header
+    }
+
+    pub(crate) fn toc(&self) -> &[u8] {
+        &self.toc
+    }
+
+    pub(crate) fn lf_global(&self) -> &[u8] {
+        &self.lf_global
+    }
+
+    pub(crate) fn hf_global(&self) -> &[u8] {
+        &self.hf_global
+    }
+
+    pub(crate) fn single_section(&self) -> Option<&[u8]> {
+        self.single_section.as_deref()
+    }
+
+    /// Number of DC group sections (0 in the single-section case, where
+    /// everything is in [`Self::single_section`]).
+    pub(crate) fn num_dc_sections(&self) -> usize {
+        if self.single_section.is_some() {
+            0
+        } else {
+            self.dim.num_dc_groups
+        }
+    }
+
+    pub(crate) fn num_ac_sections(&self) -> usize {
+        if self.single_section.is_some() {
+            0
+        } else {
+            self.dim.num_groups
+        }
+    }
+
+    /// Emits the DC group sections in codestream order, one band at a
+    /// time, re-decoding the scan.
+    pub(crate) fn emit_dc_sections(
+        &mut self,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), EncodeError>,
+    ) -> Result<(), EncodeError> {
+        let wp = crate::weighted_predictor::WpParams::PRESETS[0];
+        let mut decoder = (self.make_decoder)();
+        for band in bands(self.dim.ysize_blocks, self.band_block_rows) {
+            let jpg = decode_band(&mut decoder, &self.jpg, &self.ss, band)?;
+            let gy0 = band.0 / DC_GROUP_DIM_IN_BLOCKS;
+            let gy1 = band.1.div_ceil(DC_GROUP_DIM_IN_BLOCKS);
+            let groups = (gy1 - gy0) * self.dim.xsize_dc_groups;
+            let sections = self
+                .pool
+                .steal_map(&mut self.scratch, groups, |i, _scratch| {
+                    let gx = i % self.dim.xsize_dc_groups;
+                    let gy = gy0 + i / self.dim.xsize_dc_groups;
+                    let data =
+                        build_dc_group(&jpg, &self.dim, &self.ss, self.cfl.as_ref(), gx, gy)?;
+                    let (dc, meta) = collect_dc_group_tokens(&data, wp);
+                    Ok::<_, EncodeError>(section_bytes(write_dc_section(
+                        &data,
+                        &dc,
+                        &meta,
+                        &self.dc_code,
+                        wp,
+                    )))
+                });
+            for section in sections {
+                sink(&section?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Emits the AC group sections in codestream order, one band at a
+    /// time, re-decoding the scan.
+    pub(crate) fn emit_ac_sections(
+        &mut self,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), EncodeError>,
+    ) -> Result<(), EncodeError> {
+        let mut decoder = (self.make_decoder)();
+        for band in bands(self.dim.ysize_blocks, self.band_block_rows) {
+            let jpg = decode_band(&mut decoder, &self.jpg, &self.ss, band)?;
+            let gy0 = band.0 / GROUP_DIM_IN_BLOCKS;
+            let gy1 = band.1.div_ceil(GROUP_DIM_IN_BLOCKS);
+            let groups = (gy1 - gy0) * self.dim.xsize_groups;
+            let sections = self
+                .pool
+                .steal_map(&mut self.scratch, groups, |i, _scratch| {
+                    let gx = i % self.dim.xsize_groups;
+                    let gy = gy0 + i / self.dim.xsize_groups;
+                    let tokens = tokenize_ac_group(
+                        &jpg,
+                        &self.dim,
+                        &self.ss,
+                        &self.bctx,
+                        self.cfl.as_ref(),
+                        &self.scan,
+                        gx,
+                        gy,
+                    );
+                    let mut section = BitWriter::new();
+                    emit_tokens(&tokens, &self.ac_code.as_ref(), &mut section);
+                    section_bytes(section)
+                });
+            for section in &sections {
+                sink(section)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Band block-row ranges `[by0, by1)` covering the frame.
+fn bands(ysize_blocks: usize, band_block_rows: usize) -> Vec<(usize, usize)> {
+    (0..ysize_blocks)
+        .step_by(band_block_rows)
+        .map(|by0| (by0, (by0 + band_block_rows).min(ysize_blocks)))
+        .collect()
+}
+
+/// A band's coefficient slabs as a `JpegData` the encode helpers can read
+/// with absolute block coordinates.
+fn band_jpg(header: &JpegData, ss: &ChannelLayout, band: (usize, usize)) -> JpegData {
+    let max_v = header.max_v_samp();
+    let components = header
+        .components
+        .iter()
+        .map(|comp| {
+            let first = band.0 * comp.v_samp_factor / max_v;
+            let rows = (band.1 * comp.v_samp_factor / max_v)
+                .min(comp.height_in_blocks)
+                .saturating_sub(first);
+            // A single-component scan decodes one block row per unit row,
+            // which for a vertically sampled gray component is more rows
+            // than the MCU grid suggests; the slab must cover every row
+            // the decoder can touch in this band.
+            let rows = if header.components.len() == 1 {
+                rows.max((band.1 - band.0).min(comp.height_in_blocks.saturating_sub(first)))
+            } else {
+                rows
+            };
+            super::JpegComponent {
+                first_block_row: first,
+                coeffs: vec![0i16; rows * comp.width_in_blocks * DCT_BLOCK_SIZE],
+                ..comp.clone()
+            }
+        })
+        .collect();
+    let _ = ss;
+    JpegData {
+        width: header.width,
+        height: header.height,
+        quant: header.quant.clone(),
+        components,
+        ..Default::default()
+    }
+}
+
+/// Decodes one band with `decoder` into fresh slabs.
+fn decode_band(
+    decoder: &mut BandDecoder<'_>,
+    header: &JpegData,
+    ss: &ChannelLayout,
+    band: (usize, usize),
+) -> Result<JpegData, EncodeError> {
+    let mut jpg = band_jpg(header, ss, band);
+    let unit_rows = if header.scan_info[0].num_components == 1 {
+        band.1 - band.0
+    } else {
+        (band.1 - band.0) / header.max_v_samp()
+    };
+    decoder
+        .decode_band(&mut jpg, unit_rows)
+        .map_err(|e| EncodeError::Jpeg(e.to_string()))?;
+    Ok(jpg)
+}
+
+/// A section as bytes, zero-padded to a byte boundary as the TOC
+/// assembly pads it.
+fn section_bytes(mut section: BitWriter) -> Vec<u8> {
+    section.zero_pad_to_byte();
+    section.into_bytes()
+}
+
+/// Statistics and sizing passes of the chunked transcode. `jpg` is the
+/// header-only parse (no coefficient planes); `make_decoder` creates a
+/// fresh band decoder over the input for each pass. The gate (sequential
+/// single interleaved scan, no gain map) is the caller's; layout support
+/// is checked here, before anything is emitted.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_chunked<'a>(
+    jpg: &JpegData,
+    icc: Option<&[u8]>,
+    orientation: Orientation,
+    speed: Speed,
+    num_threads: usize,
+    statistics: super::ChunkedStatistics,
+    band_block_rows: usize,
+    mut make_decoder: Box<dyn FnMut() -> BandDecoder<'a> + 'a>,
+) -> Result<ChunkedJpeg<'a>, EncodeError> {
+    let ss = check_supported(jpg).map_err(|e| EncodeError::Jpeg(e.to_string()))?;
+    let dim = Dim::new(jpg.width, jpg.height, &ss);
+    let pool = ThreadPool::new(num_threads);
+    let mut scratch = Box::<CoderScratch>::default();
+    let effort = Effort::chunked(speed);
+    let (qtable, dc_quant) = quant_tables(jpg, &ss);
+    let wp = crate::weighted_predictor::WpParams::PRESETS[0];
+    let band_list = bands(dim.ysize_blocks, band_block_rows);
+    // First-band statistics only differ from exact on multi-band
+    // images; a single band is the whole image either way.
+    let first_band_only = statistics == super::ChunkedStatistics::FirstBand && band_list.len() > 1;
+    let stats_bands: &[(usize, usize)] = if first_band_only {
+        &band_list[..1]
+    } else {
+        &band_list
+    };
+    let stats_rows = stats_bands.last().map_or(0, |band| band.1);
+    // ---- Pass A: CfL fits, block-context thresholds, coefficient orders ----
+    // CfL tiles are fitted band by band and the maps retained; in
+    // exact mode the enable decision waits for every tile, as in the
+    // one-shot encoder, in first-band mode it is frozen after the
+    // first band and later tiles are fitted in the sizing pass.
+    // Tallies taken with a fitted zero factor are the uncoded residuals,
+    // so disabling CfL afterwards does not invalidate them. The first
+    // band's slabs are retained in first-band mode so its tokens can
+    // build the frozen codes without another decode.
+    let mut cfl = JpegCfl::unfitted(jpg, &dim, &ss);
+    let mut luma_counts = vec![0u32; 2048];
+    let mut tallies = [[0u64; DCT_BLOCK_SIZE]; 3];
+    let mut first_band_jpg: Option<JpegData> = None;
+    {
+        let mut decoder = make_decoder();
+        for &band in stats_bands {
+            let band_jpg = decode_band(&mut decoder, jpg, &ss, band)?;
+            if let Some(c) = &mut cfl {
+                let ty0 = band.0 / CFL_TILE_DIM_IN_BLOCKS;
+                let ty1 = band.1.div_ceil(CFL_TILE_DIM_IN_BLOCKS);
+                c.fit_tiles(&band_jpg, &dim, &ss, ty0, ty1, &pool, &mut scratch);
+            }
+            let counts = BlockCtx::luma_dc_counts(&band_jpg, &dim, &ss, band.0, band.1);
+            for (total, &n) in luma_counts.iter_mut().zip(&counts) {
+                *total += n;
+            }
+            coeff_order_tallies(
+                &band_jpg,
+                &dim,
+                &ss,
+                cfl.as_ref(),
+                band.0,
+                band.1,
+                &mut tallies,
+                &pool,
+                &mut scratch,
+            );
+            if first_band_only {
+                first_band_jpg = Some(band_jpg);
+            }
+        }
+    }
+    if let Some(c) = &cfl {
+        if c.tiles_all_zero(0, stats_rows.div_ceil(CFL_TILE_DIM_IN_BLOCKS)) {
+            cfl = None;
+        }
+    }
+
+    let flat_ctx = dim.xsize_blocks * dim.ysize_blocks <= FLAT_BLOCK_CTX_BLOCKS;
+    let total_blocks = dim.xsize_blocks * dim.ysize_blocks;
+    let bctx = BlockCtx::luma_quantiles_from_counts(
+        &luma_counts,
+        dim.xsize_blocks * stats_rows,
+        total_blocks,
+        &ss,
+        &qtable,
+        flat_ctx,
+    );
+    drop(luma_counts);
+
+    let orders = orders_from_tallies(&tallies, &dim, &ss, stats_rows);
+    let custom = orders.iter().any(|o| !coeff_order::is_identity(o));
+    let mut scan = [[0u8; DCT_BLOCK_SIZE]; 3];
+    for c in 0..3 {
+        for k in 0..DCT_BLOCK_SIZE {
+            scan[c][k] = if custom {
+                K_COEFF_ORDER_8X8[orders[c][k] as usize]
+            } else {
+                K_COEFF_ORDER_8X8[k]
+            };
+        }
+    }
+    let perm = custom.then(|| {
+        let mut perm_tokens: Vec<Token> = Vec::new();
+        for order in &orders {
+            coeff_order::tokenize_permutation(order, 1, &mut perm_tokens);
+        }
+        perm_tokens
+    });
+
+    // Tokenizes one band's DC and AC groups (in group order) from its
+    // decoded slabs. Shared by the histogram, sample and recount
+    // passes; tokens are dropped after each band is accumulated.
+    let band_tokens = |pool: &ThreadPool,
+                       scratch: &mut CoderScratch,
+                       band_jpg: &JpegData,
+                       band: (usize, usize)|
+     -> Result<(Vec<Vec<Token>>, Vec<Vec<Token>>), EncodeError> {
+        let gy0 = band.0 / DC_GROUP_DIM_IN_BLOCKS;
+        let gy1 = band.1.div_ceil(DC_GROUP_DIM_IN_BLOCKS);
+        let dc_pairs = pool
+            .steal_map(scratch, (gy1 - gy0) * dim.xsize_dc_groups, |i, _scratch| {
+                let gx = i % dim.xsize_dc_groups;
+                let gy = gy0 + i / dim.xsize_dc_groups;
+                let data = build_dc_group(band_jpg, &dim, &ss, cfl.as_ref(), gx, gy)?;
+                Ok::<_, EncodeError>(collect_dc_group_tokens(&data, wp))
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        // DC streams then metadata streams, the one-shot stream order
+        // within the band.
+        let mut dc_tokens: Vec<Vec<Token>> = Vec::with_capacity(dc_pairs.len() * 2);
+        let mut meta_tokens: Vec<Vec<Token>> = Vec::with_capacity(dc_pairs.len());
+        for (dc, meta) in dc_pairs {
+            dc_tokens.push(dc);
+            meta_tokens.push(meta);
+        }
+        dc_tokens.extend(meta_tokens);
+        let gy0 = band.0 / GROUP_DIM_IN_BLOCKS;
+        let gy1 = band.1.div_ceil(GROUP_DIM_IN_BLOCKS);
+        let ac_tokens = pool.steal_map(scratch, (gy1 - gy0) * dim.xsize_groups, |i, _scratch| {
+            tokenize_ac_group(
+                band_jpg,
+                &dim,
+                &ss,
+                &bctx,
+                cfl.as_ref(),
+                &scan,
+                i % dim.xsize_groups,
+                gy0 + i / dim.xsize_groups,
+            )
+        });
+        Ok((dc_tokens, ac_tokens))
+    };
+
+    // ---- DC/AC entropy codes ----
+    // Exact mode clusters whole-image token histograms (Pass B below);
+    // first-band mode clusters the retained first band's tokens and
+    // floors every symbol count, with default hybrid-uint configs and
+    // no refinement, so tokens from later bands always stay codable.
+    let (dc_code, ac_code) = if first_band_only {
+        let first = first_band_jpg
+            .take()
+            .expect("first band retained for frozen statistics");
+        let (dc_tokens, ac_tokens) = band_tokens(&pool, &mut scratch, &first, band_list[0])?;
+        drop(first);
+        let mut dc_histograms = vec![Histogram::new(); K_NUM_DC_CONTEXTS];
+        accumulate_context_histograms(&dc_tokens, &mut dc_histograms, &pool, &mut scratch);
+        let dc_code =
+            PendingJpegEntropyCode::cluster(dc_histograms, &mut scratch.huffman_pool, Some(&pool))
+                .finish_frozen(&mut scratch.huffman_pool, Some(&pool));
+        let mut ac_histograms = vec![Histogram::new(); bctx.num_ac_contexts()];
+        accumulate_context_histograms(&ac_tokens, &mut ac_histograms, &pool, &mut scratch);
+        let ac_code =
+            PendingJpegEntropyCode::cluster(ac_histograms, &mut scratch.huffman_pool, Some(&pool))
+                .finish_frozen(&mut scratch.huffman_pool, Some(&pool));
+        (dc_code, ac_code)
+    } else {
+        // ---- Pass B: exact token histograms, clustered as one-shot ----
+        let mut dc_histograms = vec![Histogram::new(); K_NUM_DC_CONTEXTS];
+        let mut ac_histograms = vec![Histogram::new(); bctx.num_ac_contexts()];
+        let mut ac_token_count = 0usize;
+        {
+            let mut decoder = make_decoder();
+            for &band in &band_list {
+                let band_jpg = decode_band(&mut decoder, jpg, &ss, band)?;
+                let (dc_tokens, ac_tokens) = band_tokens(&pool, &mut scratch, &band_jpg, band)?;
+                accumulate_context_histograms(&dc_tokens, &mut dc_histograms, &pool, &mut scratch);
+                ac_token_count += ac_tokens.iter().map(Vec::len).sum::<usize>();
+                accumulate_context_histograms(&ac_tokens, &mut ac_histograms, &pool, &mut scratch);
+            }
+        }
+        // Refinement reclustering (Medium and up) starts from the exact
+        // default-config context histograms; retain them only then.
+        let reclusters = |refinement: Option<AnsRefinement>| {
+            matches!(
+                refinement,
+                Some(
+                    AnsRefinement::Slow
+                        | AnsRefinement::ExtraSlow
+                        | AnsRefinement::Fast { recluster: true }
+                )
+            )
+        };
+        let small = ac_token_count <= effort.small_stream_tokens;
+        let ac_used_contexts = ac_histograms.iter().filter(|h| h.total_count != 0).count();
+        let ac_small = small && ac_used_contexts > 1;
+        let dc_context_histograms = reclusters(effort.refinement).then(|| dc_histograms.clone());
+        let ac_context_histograms =
+            reclusters(effort.ac_refinement(small)).then(|| ac_histograms.clone());
+        // Per-context histograms under the final configs, for refinement:
+        // the B1 histograms when configs stay default, replaced by the
+        // recount pass's when they move.
+        let mut dc_config_histograms = effort.refinement.is_some().then(|| dc_histograms.clone());
+        let mut ac_config_histograms = effort.refinement.is_some().then(|| ac_histograms.clone());
+        let mut dc_pending =
+            PendingJpegEntropyCode::cluster(dc_histograms, &mut scratch.huffman_pool, Some(&pool));
+        let mut ac_pending = if ac_small {
+            PendingJpegEntropyCode::cluster_small(
+                ac_histograms,
+                4 + ac_token_count / effort.small_cluster_tokens,
+                &pool,
+            )
+            .expect("more than one context in use")
+        } else {
+            PendingJpegEntropyCode::cluster(ac_histograms, &mut scratch.huffman_pool, Some(&pool))
+        };
+
+        // ---- Pass B2: hybrid-uint config samples ----
+        // AC samples follow the one-shot stream order (group order) exactly;
+        // DC samples interleave each band's DC and metadata streams where
+        // the one-shot gather walks all DC streams first, which can pick a
+        // different sample set for the same clusters.
+        if effort.select_configs || ac_small {
+            let mut dc_samples = HybridUintSamples::new(&dc_pending.cluster_counts());
+            let mut ac_samples = HybridUintSamples::new(&ac_pending.cluster_counts());
+            let mut dc_seen = vec![0usize; dc_pending.cluster_counts().len()];
+            let mut ac_seen = vec![0usize; ac_pending.cluster_counts().len()];
+            let mut ac_maxima = vec![0u32; ac_pending.cluster_counts().len()];
+            let dc_map = dc_pending.context_map().to_vec();
+            let ac_map = ac_pending.context_map().to_vec();
+            let mut decoder = make_decoder();
+            for &band in &band_list {
+                let band_jpg = decode_band(&mut decoder, jpg, &ss, band)?;
+                let (dc_tokens, ac_tokens) = band_tokens(&pool, &mut scratch, &band_jpg, band)?;
+                gather_hybrid_samples_into(
+                    &dc_tokens,
+                    &dc_map,
+                    &mut dc_samples,
+                    &mut dc_seen,
+                    None,
+                    &pool,
+                    &mut scratch,
+                );
+                gather_hybrid_samples_into(
+                    &ac_tokens,
+                    &ac_map,
+                    &mut ac_samples,
+                    &mut ac_seen,
+                    ac_small.then_some(ac_maxima.as_mut_slice()),
+                    &pool,
+                    &mut scratch,
+                );
+            }
+            dc_pending.select_configs(
+                &dc_samples,
+                None,
+                effort.select_configs,
+                &pool,
+                &mut scratch,
+            );
+            ac_pending.select_configs(
+                &ac_samples,
+                ac_small.then_some(ac_maxima.as_slice()),
+                effort.select_configs,
+                &pool,
+                &mut scratch,
+            );
+        }
+
+        // ---- Pass B3: recount histograms under selected configs ----
+        // Accumulated per context (refinement reuses them); the clustered
+        // recount the code builder needs is their sum over the context map.
+        let mut dc_recount = dc_pending
+            .needs_recount()
+            .then(|| vec![Histogram::new(); K_NUM_DC_CONTEXTS]);
+        let mut ac_recount = ac_pending
+            .needs_recount()
+            .then(|| vec![Histogram::new(); bctx.num_ac_contexts()]);
+        if dc_recount.is_some() || ac_recount.is_some() {
+            let dc_map = dc_pending.context_map().to_vec();
+            let ac_map = ac_pending.context_map().to_vec();
+            let dc_configs = dc_pending.configs().to_vec();
+            let ac_configs = ac_pending.configs().to_vec();
+            let mut decoder = make_decoder();
+            for &band in &band_list {
+                let band_jpg = decode_band(&mut decoder, jpg, &ss, band)?;
+                let (dc_tokens, ac_tokens) = band_tokens(&pool, &mut scratch, &band_jpg, band)?;
+                if let Some(histograms) = &mut dc_recount {
+                    accumulate_context_histograms_with(
+                        &dc_tokens,
+                        histograms,
+                        &dc_map,
+                        &dc_configs,
+                        &pool,
+                        &mut scratch,
+                    );
+                }
+                if let Some(histograms) = &mut ac_recount {
+                    accumulate_context_histograms_with(
+                        &ac_tokens,
+                        histograms,
+                        &ac_map,
+                        &ac_configs,
+                        &pool,
+                        &mut scratch,
+                    );
+                }
+            }
+        }
+        let clustered_from_contexts =
+            |context_histograms: &[Histogram], pending: &PendingJpegEntropyCode| {
+                let mut clustered = vec![Histogram::new(); pending.configs().len()];
+                for (context, histogram) in context_histograms.iter().enumerate() {
+                    let cluster = &mut clustered[pending.context_map()[context] as usize];
+                    for (count, &added) in cluster.counts.iter_mut().zip(&histogram.counts) {
+                        *count += added;
+                    }
+                    cluster.total_count += histogram.total_count;
+                }
+                clustered
+            };
+        let dc_clustered_recount = dc_recount
+            .as_ref()
+            .map(|histograms| clustered_from_contexts(histograms, &dc_pending));
+        let ac_clustered_recount = ac_recount
+            .as_ref()
+            .map(|histograms| clustered_from_contexts(histograms, &ac_pending));
+        if dc_recount.is_some() {
+            dc_config_histograms = dc_recount;
+        }
+        if ac_recount.is_some() {
+            ac_config_histograms = ac_recount;
+        }
+        let mut dc_code =
+            dc_pending.finish(dc_clustered_recount, &mut scratch.huffman_pool, Some(&pool));
+        let mut ac_code =
+            ac_pending.finish(ac_clustered_recount, &mut scratch.huffman_pool, Some(&pool));
+
+        // ---- Refinement over re-tokenized bands ----
+        // The same steps and exact acceptance pricing as the one-shot
+        // refinement, with DC and AC sharing each band walk. ExtraSlow's
+        // exhaustive config search is dropped with the other races.
+        if let (Some(dc_refinement), Some(ac_refinement)) =
+            (effort.refinement, effort.ac_refinement(small))
+        {
+            let mut bundles = [
+                BandedRefinement {
+                    code: &mut dc_code,
+                    refinement: dc_refinement,
+                    num_streams: 2 * dim.num_dc_groups,
+                    context_histograms: dc_context_histograms.as_deref(),
+                    context_histograms_config: dc_config_histograms.as_deref(),
+                },
+                BandedRefinement {
+                    code: &mut ac_code,
+                    refinement: ac_refinement,
+                    num_streams: dim.num_groups,
+                    context_histograms: ac_context_histograms.as_deref(),
+                    context_histograms_config: ac_config_histograms.as_deref(),
+                },
+            ];
+            let mut source = |scratch: &mut CoderScratch,
+                              sink: &mut dyn FnMut(usize, &[Vec<Token>], &mut CoderScratch)|
+             -> Result<(), EncodeError> {
+                let mut decoder = make_decoder();
+                for &band in &band_list {
+                    let band_jpg = decode_band(&mut decoder, jpg, &ss, band)?;
+                    let (dc_tokens, ac_tokens) = band_tokens(&pool, scratch, &band_jpg, band)?;
+                    sink(0, &dc_tokens, scratch);
+                    sink(1, &ac_tokens, scratch);
+                }
+                Ok(())
+            };
+            refine_entropy_bundles_banded(&mut bundles, &pool, &mut scratch, &mut source)?;
+        }
+
+        (dc_code, ac_code)
+    };
+
+    let hf_global_writer = write_ac_global(&dim, &qtable, perm.as_deref(), &ac_code, &mut scratch);
+    let hf_global = section_bytes(hf_global_writer.clone());
+
+    let dc_global_common = write_dc_global_common(dc_quant, &bctx, &mut scratch)?;
+    let lf_global_writer = write_lf_global(
+        &dc_global_common,
+        None,
+        dim.num_dc_groups,
+        &dc_code,
+        &mut scratch,
+    );
+    let lf_global = section_bytes(lf_global_writer.clone());
+
+    // ---- Sizing pass ----
+    let single = dim.num_groups == 1 && dim.num_dc_groups == 1;
+    let mut dc_sizes = vec![0usize; dim.num_dc_groups];
+    let mut ac_sizes = vec![0usize; dim.num_groups];
+    let mut single_parts: Vec<BitWriter> = Vec::new();
+    let mut decoder = make_decoder();
+    for (band_index, &band) in band_list.iter().enumerate() {
+        let band_jpg = decode_band(&mut decoder, jpg, &ss, band)?;
+        // First-band mode froze only the CfL enable decision; later
+        // bands' tiles are fitted here, before they are tokenized,
+        // and the retained maps serve the emission passes.
+        if first_band_only && band_index > 0 {
+            if let Some(c) = &mut cfl {
+                let ty0 = band.0 / CFL_TILE_DIM_IN_BLOCKS;
+                let ty1 = band.1.div_ceil(CFL_TILE_DIM_IN_BLOCKS);
+                c.fit_tiles(&band_jpg, &dim, &ss, ty0, ty1, &pool, &mut scratch);
+            }
+        }
+        let gy0 = band.0 / DC_GROUP_DIM_IN_BLOCKS;
+        let gy1 = band.1.div_ceil(DC_GROUP_DIM_IN_BLOCKS);
+        let dc_sections = pool.steal_map(
+            &mut scratch,
+            (gy1 - gy0) * dim.xsize_dc_groups,
+            |i, _scratch| {
+                let gx = i % dim.xsize_dc_groups;
+                let gy = gy0 + i / dim.xsize_dc_groups;
+                let data = build_dc_group(&band_jpg, &dim, &ss, cfl.as_ref(), gx, gy)?;
+                let (dc, meta) = collect_dc_group_tokens(&data, wp);
+                Ok::<_, EncodeError>(write_dc_section(&data, &dc, &meta, &dc_code, wp))
+            },
+        );
+        for (i, section) in dc_sections.into_iter().enumerate() {
+            let section = section?;
+            dc_sizes[gy0 * dim.xsize_dc_groups + i] = section.bits_written().div_ceil(8);
+            if single {
+                single_parts.push(section);
+            }
+        }
+        let gy0 = band.0 / GROUP_DIM_IN_BLOCKS;
+        let gy1 = band.1.div_ceil(GROUP_DIM_IN_BLOCKS);
+        let ac_sections = pool.steal_map(
+            &mut scratch,
+            (gy1 - gy0) * dim.xsize_groups,
+            |i, _scratch| {
+                let gx = i % dim.xsize_groups;
+                let gy = gy0 + i / dim.xsize_groups;
+                let tokens =
+                    tokenize_ac_group(&band_jpg, &dim, &ss, &bctx, cfl.as_ref(), &scan, gx, gy);
+                let mut section = BitWriter::new();
+                emit_tokens(&tokens, &ac_code.as_ref(), &mut section);
+                section
+            },
+        );
+        for (i, section) in ac_sections.into_iter().enumerate() {
+            ac_sizes[gy0 * dim.xsize_groups + i] = section.bits_written().div_ceil(8);
+            if single {
+                single_parts.push(section);
+            }
+        }
+    }
+    let padding_bits = decoder.padding_bits.clone();
+    let has_zero_padding_bit = decoder.has_zero_padding_bit;
+    drop(decoder);
+
+    // ---- Header and TOC chunks ----
+    let mut header = BitWriter::new();
+    header.write(8, 0xFF);
+    header.write(8, 0x0A);
+    write_size_header(&mut header, dim.xsize, dim.ysize);
+    write_image_metadata(&mut header, icc, ss.gray, orientation, &mut scratch);
+    write_frame_header(&mut header, &ss);
+    header.write(1, 0); // TOC permutation flag: none
+    header.zero_pad_to_byte();
+    let header = header.into_bytes();
+
+    let (toc, single_section) = if single {
+        // [LfGlobal, DC, HfGlobal, AC] concatenated bitwise, as the
+        // one-shot combine does for a single-group frame.
+        debug_assert_eq!(single_parts.len(), 2);
+        let mut combined = lf_global_writer;
+        combined.append(&single_parts[0]);
+        combined.append(&hf_global_writer);
+        combined.append(&single_parts[1]);
+        let combined = section_bytes(combined);
+        let mut toc = BitWriter::new();
+        crate::frame::write_toc_sizes(&[combined.len()], &mut toc);
+        (toc.into_bytes(), Some(combined))
+    } else {
+        let mut sizes = Vec::with_capacity(2 + dim.num_dc_groups + dim.num_groups);
+        sizes.push(lf_global.len());
+        sizes.extend_from_slice(&dc_sizes);
+        sizes.push(hf_global.len());
+        sizes.extend_from_slice(&ac_sizes);
+        let mut toc = BitWriter::new();
+        crate::frame::write_toc_sizes(&sizes, &mut toc);
+        (toc.into_bytes(), None)
+    };
+
+    Ok(ChunkedJpeg {
+        header,
+        toc,
+        lf_global,
+        hf_global,
+        single_section,
+        padding_bits,
+        has_zero_padding_bit,
+        jpg: jpg.clone(),
+        ss,
+        dim,
+        bctx,
+        cfl,
+        dc_code,
+        ac_code,
+        scan,
+        band_block_rows,
+        pool,
+        scratch,
+        make_decoder,
+    })
 }

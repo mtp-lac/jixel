@@ -28,6 +28,7 @@
  */
 #![allow(clippy::explicit_counter_loop)]
 
+use crate::chunked_io::{io_err, write_box, write_jxlp};
 use crate::thread_pool::ThreadPool;
 use crate::{
     ColorSpace, EncodeError, Orientation, Primaries, RenderingIntent, TransferFunction, WhitePoint,
@@ -1259,49 +1260,6 @@ fn fl_pool(w: usize, h: usize, meta: &FlMeta) -> ThreadPool {
 // whole-image planes, so peak memory is bounded by one band of planes
 // plus one band of finished sections instead of the whole image. The
 // price is roughly 2x group-coding work versus one-shot.
-
-fn io_err(e: std::io::Error) -> EncodeError {
-    EncodeError::Io(e.to_string())
-}
-
-fn write_box<W: std::io::Write>(
-    out: &mut W,
-    kind: &[u8; 4],
-    contents: &[u8],
-) -> Result<(), EncodeError> {
-    let size = 8u64 + contents.len() as u64;
-    if size <= u32::MAX as u64 {
-        out.write_all(&(size as u32).to_be_bytes())
-            .map_err(io_err)?;
-        out.write_all(kind).map_err(io_err)?;
-    } else {
-        out.write_all(&1u32.to_be_bytes()).map_err(io_err)?;
-        out.write_all(kind).map_err(io_err)?;
-        out.write_all(&(size + 8).to_be_bytes()).map_err(io_err)?;
-    }
-    out.write_all(contents).map_err(io_err)
-}
-
-fn write_jxlp<W: std::io::Write>(
-    out: &mut W,
-    counter: u32,
-    last: bool,
-    payload: &[u8],
-) -> Result<(), EncodeError> {
-    let size = 8u64 + 4 + payload.len() as u64;
-    if size <= u32::MAX as u64 {
-        out.write_all(&(size as u32).to_be_bytes())
-            .map_err(io_err)?;
-        out.write_all(b"jxlp").map_err(io_err)?;
-    } else {
-        out.write_all(&1u32.to_be_bytes()).map_err(io_err)?;
-        out.write_all(b"jxlp").map_err(io_err)?;
-        out.write_all(&(size + 8).to_be_bytes()).map_err(io_err)?;
-    }
-    let counter = counter | if last { 0x8000_0000 } else { 0 };
-    out.write_all(&counter.to_be_bytes()).map_err(io_err)?;
-    out.write_all(payload).map_err(io_err)
-}
 
 fn write_container_preamble<W: std::io::Write>(out: &mut W, level: u8) -> Result<(), EncodeError> {
     // JXL signature box, ftyp box, jxll level box (as in wrap_jxl_container).
