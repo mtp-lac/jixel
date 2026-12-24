@@ -33,6 +33,8 @@
 mod ac_entropy;
 mod ac_groups;
 mod chroma;
+mod chunked;
+pub(crate) use chunked::encode_image_chunked;
 mod dc_entropy;
 pub(crate) use dc_entropy::{MaDcBudget, dc_wp_proxy_bits, learn_ma_dc_arm};
 mod dc_groups;
@@ -72,7 +74,7 @@ pub(crate) use encoder::{encode_frame, encode_modular_crop_frame};
 pub(crate) use header::write_quant_scales;
 pub(crate) use metadata::{ac_metadata_context, collect_ac_metadata_tokens};
 pub(crate) use quantization::epf_sharpness_id;
-pub(crate) use sections::{combine_sections, combined_sections_size};
+pub(crate) use sections::{combine_sections, combined_sections_size, write_toc_sizes};
 
 const K_BLOCK_DIM: usize = 8;
 const K_TILE_DIM: usize = 64;
@@ -81,6 +83,7 @@ pub(crate) const K_DC_GROUP_DIM: usize = 2048;
 const K_GROUP_DIM_IN_BLOCKS: usize = 32; // = K_GROUP_DIM / K_BLOCK_DIM
 const K_TILE_DIM_IN_BLOCKS: usize = 8; // = K_TILE_DIM / K_BLOCK_DIM
 
+#[derive(Clone, Copy)]
 #[allow(dead_code)]
 struct ImageDim {
     xsize: usize,

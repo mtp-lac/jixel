@@ -46,6 +46,7 @@ mod avx;
 mod bilevel_lossy;
 mod bit_writer;
 mod cell_layer;
+mod chunked_io;
 mod clip_continuation;
 mod cmyk;
 mod coder_scratch;
@@ -136,19 +137,23 @@ pub use color_encoding::{
 };
 pub use encode_image::{
     Arbiter, DecodingSpeed, EncodeConfig, GroupOrder, LossyModular, Speed, distance_from_quality,
-    encode_image, encode_image_10bit, encode_image_12bit, encode_image_16bit, encode_image_f16,
-    encode_image_f32, encode_image_gray, encode_image_gray_10bit, encode_image_gray_12bit,
-    encode_image_gray_16bit, encode_image_gray_alpha, encode_image_gray_alpha_10bit,
-    encode_image_gray_alpha_12bit, encode_image_gray_alpha_16bit, encode_image_gray_f16,
-    encode_image_gray_f32, encode_image_with_alpha, encode_image_with_alpha_10bit,
-    encode_image_with_alpha_12bit, encode_image_with_alpha_16bit, encode_image_with_alpha_f16,
-    encode_image_with_alpha_f32,
+    encode_image, encode_image_10bit, encode_image_12bit, encode_image_16bit, encode_image_chunked,
+    encode_image_f16, encode_image_f32, encode_image_gray, encode_image_gray_10bit,
+    encode_image_gray_12bit, encode_image_gray_16bit, encode_image_gray_alpha,
+    encode_image_gray_alpha_10bit, encode_image_gray_alpha_12bit, encode_image_gray_alpha_16bit,
+    encode_image_gray_f16, encode_image_gray_f32, encode_image_with_alpha,
+    encode_image_with_alpha_10bit, encode_image_with_alpha_12bit, encode_image_with_alpha_16bit,
+    encode_image_with_alpha_f16, encode_image_with_alpha_f32, encode_lossless_chunked,
 };
-pub use fast_loseless::{FlMeta, encode_fast_lossless, encode_fast_lossless_u16};
+pub use fast_loseless::{
+    FlMeta, encode_fast_lossless, encode_fast_lossless_chunked, encode_fast_lossless_u16,
+    encode_fast_lossless_u16_chunked,
+};
 pub use gain_map::{GainMap, GainMapPixels};
 pub use iso_gain_map::{GainMapFloats, IsoGainMap};
 pub use jpeg::{
-    BrotliCompression, JpegTranscodeConfig, encode_jpeg_lossless, encode_jpeg_lossless_with_config,
+    BrotliCompression, ChunkedStatistics, JpegTranscodeConfig, encode_jpeg_lossless,
+    encode_jpeg_lossless_chunked, encode_jpeg_lossless_with_config,
 };
 pub use noise::Grain;
 pub use orientation::Orientation;

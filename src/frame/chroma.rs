@@ -50,8 +50,16 @@ fn constant_block_fraction(xyb: &Image3F) -> f32 {
     if bw == 0 || bh == 0 {
         return 0.0;
     }
+    constant_blocks_in_rows(xyb, 0..bh) as f32 / (bw * bh) as f32
+}
+
+/// Constant whole 8x8 blocks in block rows `rows` of `xyb` (which may be
+/// a band slab addressed absolutely): the chunked encoder's per-band
+/// share of [`constant_block_fraction`].
+pub(super) fn constant_blocks_in_rows(xyb: &Image3F, rows: std::ops::Range<usize>) -> usize {
+    let bw = xyb.xsize() / 8;
     let mut constant = 0usize;
-    for by in 0..bh {
+    for by in rows {
         for bx in 0..bw {
             let x0 = bx * 8;
             let is_constant = (0..3).all(|c| {
@@ -65,7 +73,7 @@ fn constant_block_fraction(xyb: &Image3F) -> f32 {
             constant += usize::from(is_constant);
         }
     }
-    constant as f32 / (bw * bh) as f32
+    constant
 }
 
 const SAT_QM_THRESHOLD: f32 = 0.055;
@@ -98,19 +106,33 @@ const PIXEL_CHROMACITY_MIN_PIXELS: u32 = 4;
 /// running counts passed every level, which is what the final counts yield
 /// whenever they do.
 fn pixel_chromacity_steps(xyb: &Image3F, pool: &ThreadPool) -> (u32, u32) {
-    static X_LEVELS: [f32; 3] = [0.015, 0.022, 0.026];
-    static B_LEVELS: [f32; 3] = [0.28, 0.33, 0.38];
-    static BAND_ROWS: usize = 64;
     let (w, h) = (xyb.xsize(), xyb.ysize());
     if w < 2 || h < 2 {
         return (0, 0);
     }
+    chromacity_steps_from_counts(pixel_chromacity_counts(xyb, 1..h, pool))
+}
+
+/// Integer pixel-chromacity counts `(x_counts, b_counts, exposed_blue)`
+/// over row pairs `(y - 1, y)` for `y` in `rows`: the chunked encoder
+/// sums these over bands (the slab must hold row `rows.start - 1`).
+pub(super) fn pixel_chromacity_counts(
+    xyb: &Image3F,
+    rows: std::ops::Range<usize>,
+    pool: &ThreadPool,
+) -> ([u32; 3], [u32; 3], u32) {
+    static X_LEVELS: [f32; 3] = [0.015, 0.022, 0.026];
+    static B_LEVELS: [f32; 3] = [0.28, 0.33, 0.38];
+    static BAND_ROWS: usize = 64;
     let (mut x_counts, mut b_counts, mut exposed_blue) = ([0u32; 3], [0u32; 3], 0u32);
-    // Row pairs (y - 1, y) for y in 1..h, by bands of the current row.
-    let partials = pool.map((h - 1).div_ceil(BAND_ROWS), |band| {
+    if xyb.xsize() < 2 || rows.is_empty() {
+        return (x_counts, b_counts, exposed_blue);
+    }
+    // Row pairs (y - 1, y) for y in rows, by bands of the current row.
+    let partials = pool.map(rows.len().div_ceil(BAND_ROWS), |band| {
         let (mut x_counts, mut b_counts, mut exposed_blue) = ([0u32; 3], [0u32; 3], 0u32);
-        let y0 = 1 + band * BAND_ROWS;
-        let y1 = (y0 + BAND_ROWS).min(h);
+        let y0 = rows.start + band * BAND_ROWS;
+        let y1 = (y0 + BAND_ROWS).min(rows.end);
         for y in y0..y1 {
             let [xp, yp, bp] = [0, 1, 2].map(|c| xyb.plane_row(c, y - 1));
             let [xr, yr, br] = [0, 1, 2].map(|c| xyb.plane_row(c, y));
@@ -150,6 +172,13 @@ fn pixel_chromacity_steps(xyb: &Image3F, pool: &ThreadPool) -> (u32, u32) {
         }
         exposed_blue += exposed;
     }
+    (x_counts, b_counts, exposed_blue)
+}
+
+/// The `(x_steps, b_steps)` of summed [`pixel_chromacity_counts`].
+pub(super) fn chromacity_steps_from_counts(
+    (x_counts, b_counts, exposed_blue): ([u32; 3], [u32; 3], u32),
+) -> (u32, u32) {
     // Counts shrink level by level, so the passed levels are a prefix.
     let level = |counts: [u32; 3]| {
         counts
@@ -447,6 +476,44 @@ pub(super) fn configure_chroma(
 
     apply_point_chroma_policy(ctx, distp, content, is_achromatic);
     ctx.set_screen_content(is_screen_content(xyb));
+}
+
+/// Whether the chunked encoder must run the pixel-chromacity scan:
+/// exactly the arm [`configure_chroma`] takes at Fast tier and below
+/// (no chroma policy there, B steps suppressed).
+pub(super) fn chunked_needs_chromacity(ctx: &EncodingContext, distance: f32) -> bool {
+    debug_assert!(!ctx.speed.effort().chroma_policy);
+    ctx.speed.effort().pixel_chromacity_x && distance >= PIXEL_CHROMACITY_MIN_DISTANCE
+}
+
+/// [`configure_chroma`] for the chunked encoder at Fast tier and below,
+/// from band-summed statistics: the X pixel-chromacity steps (0 when
+/// [`chunked_needs_chromacity`] is false) and the screen-content flag.
+/// Every other decision of the whole-image path is off at these tiers:
+/// no chroma policy, no content/gradient statistics, no point chroma.
+pub(super) fn configure_chroma_chunked(
+    ctx: &EncodingContext,
+    distance: f32,
+    x_steps: u32,
+    screen_content: bool,
+) {
+    debug_assert!(!ctx.speed.effort().chroma_policy);
+    ctx.set_luma_texture(0.0);
+    if distance >= PIXEL_CHROMACITY_MIN_DISTANCE {
+        ctx.raise_x_qm_scale_floor(2 + x_steps);
+        ctx.raise_b_qm_scale(2);
+    }
+    ctx.set_chroma_heavy(false);
+    ctx.set_pair_b_fine(false);
+    ctx.set_x_heavy(false);
+    ctx.set_b_heavy(false);
+    ctx.set_point_chroma(false);
+    ctx.set_screen_content(screen_content);
+}
+
+/// The screen-content decision from band-summed constant-block counts.
+pub(super) fn screen_from_constant_blocks(constant: usize, total: usize) -> bool {
+    total > 0 && constant as f32 / total as f32 >= SCREEN_CONTENT_CONSTANT_BLOCKS
 }
 
 #[cfg(test)]

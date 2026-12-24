@@ -146,6 +146,50 @@ pub(in crate::lossless) fn tokenize_channels_with_wp(
     alpha_constant: Option<i32>,
     buckets: Option<&[WpChannelContexts]>,
 ) -> Vec<Vec<Token>> {
+    tokenize_channels_band_with_wp(
+        linear,
+        alpha,
+        0,
+        xsize,
+        _ysize,
+        x0,
+        y0,
+        gw,
+        gh,
+        num_color,
+        predictors,
+        grad_pack_fn,
+        pool,
+        scratch,
+        wp_params,
+        alpha_constant,
+        buckets,
+    )
+}
+
+/// [`tokenize_channels_with_wp`] over a band slab: `linear` is a band image
+/// (absolute row addressing) and `alpha` holds only the band's rows, whose
+/// first row is image row `alpha_y_offset`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::lossless) fn tokenize_channels_band_with_wp(
+    linear: &Image3Si,
+    alpha: Option<&AlphaPlane>,
+    alpha_y_offset: usize,
+    xsize: usize,
+    _ysize: usize,
+    x0: usize,
+    y0: usize,
+    gw: usize,
+    gh: usize,
+    num_color: usize,
+    predictors: &[u32],
+    grad_pack_fn: GradPackInteriorFn,
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+    wp_params: WpParams,
+    alpha_constant: Option<i32>,
+    buckets: Option<&[WpChannelContexts]>,
+) -> Vec<Vec<Token>> {
     let nb_chans = num_color + if alpha.is_some() { 1 } else { 0 };
     pool.steal_map(scratch, nb_chans, |chan, scratch| {
         if chan >= num_color && alpha_constant.is_some() {
@@ -155,6 +199,7 @@ pub(in crate::lossless) fn tokenize_channels_with_wp(
         tokenize_channel_with_wp(
             linear,
             alpha,
+            alpha_y_offset,
             xsize,
             x0,
             y0,
@@ -194,6 +239,45 @@ pub(in crate::lossless) fn tokenize_runs_with_wp(
     alpha_constant: Option<i32>,
     buckets: Option<&[WpChannelContexts]>,
 ) -> Vec<LzToken> {
+    tokenize_runs_band_with_wp(
+        linear,
+        alpha,
+        0,
+        xsize,
+        x0,
+        y0,
+        gw,
+        gh,
+        num_color,
+        predictors,
+        grad_pack_fn,
+        scratch,
+        wp_params,
+        alpha_constant,
+        buckets,
+    )
+}
+
+/// [`tokenize_runs_with_wp`] over a band slab (see
+/// [`tokenize_channels_band_with_wp`]).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::lossless) fn tokenize_runs_band_with_wp(
+    linear: &Image3Si,
+    alpha: Option<&AlphaPlane>,
+    alpha_y_offset: usize,
+    xsize: usize,
+    x0: usize,
+    y0: usize,
+    gw: usize,
+    gh: usize,
+    num_color: usize,
+    predictors: &[u32],
+    grad_pack_fn: GradPackInteriorFn,
+    scratch: &mut CoderScratch,
+    wp_params: WpParams,
+    alpha_constant: Option<i32>,
+    buckets: Option<&[WpChannelContexts]>,
+) -> Vec<LzToken> {
     let nb_chans = num_color + usize::from(alpha.is_some());
     let mut out = RunLzWriter::with_capacity(gw * gh * nb_chans);
     for chan in 0..nb_chans {
@@ -203,6 +287,7 @@ pub(in crate::lossless) fn tokenize_runs_with_wp(
         tokenize_channel_with_wp(
             linear,
             alpha,
+            alpha_y_offset,
             xsize,
             x0,
             y0,
@@ -226,6 +311,7 @@ pub(in crate::lossless) fn tokenize_runs_with_wp(
 pub(super) fn tokenize_channel_with_wp(
     linear: &Image3Si,
     alpha: Option<&AlphaPlane>,
+    alpha_y_offset: usize,
     xsize: usize,
     x0: usize,
     y0: usize,
@@ -261,7 +347,7 @@ pub(super) fn tokenize_channel_with_wp(
             return;
         }
         let alpha = alpha.expect("alpha channel must exist");
-        let row = |gy: usize| (y0 + gy) * xsize + x0;
+        let row = |gy: usize| (y0 + gy - alpha_y_offset) * xsize + x0;
         match alpha {
             AlphaPlane::U8(data) => tokenize_wp_row_slices(
                 ctx,
@@ -338,7 +424,7 @@ pub(super) fn tokenize_channel_with_wp(
             AlphaPlane::U8(data) => tokenize_wp_row_slices(
                 ctx,
                 |gy| {
-                    let start = (y0 + gy) * xsize + x0;
+                    let start = (y0 + gy - alpha_y_offset) * xsize + x0;
                     &data[start..start + gw]
                 },
                 gw,
@@ -350,7 +436,7 @@ pub(super) fn tokenize_channel_with_wp(
             AlphaPlane::U16 { data, .. } => tokenize_wp_row_slices(
                 ctx,
                 |gy| {
-                    let start = (y0 + gy) * xsize + x0;
+                    let start = (y0 + gy - alpha_y_offset) * xsize + x0;
                     &data[start..start + gw]
                 },
                 gw,
@@ -362,7 +448,7 @@ pub(super) fn tokenize_channel_with_wp(
             AlphaPlane::F32(data) => tokenize_wp_row_slices(
                 ctx,
                 |gy| {
-                    let start = (y0 + gy) * xsize + x0;
+                    let start = (y0 + gy - alpha_y_offset) * xsize + x0;
                     &data[start..start + gw]
                 },
                 gw,
@@ -377,7 +463,7 @@ pub(super) fn tokenize_channel_with_wp(
             AlphaPlane::U8(data) => tokenize_sample_rows(
                 ctx,
                 |gy| {
-                    let start = (y0 + gy) * xsize + x0;
+                    let start = (y0 + gy - alpha_y_offset) * xsize + x0;
                     &data[start..start + gw]
                 },
                 gw,
@@ -390,7 +476,7 @@ pub(super) fn tokenize_channel_with_wp(
             AlphaPlane::U16 { data, .. } => tokenize_sample_rows(
                 ctx,
                 |gy| {
-                    let start = (y0 + gy) * xsize + x0;
+                    let start = (y0 + gy - alpha_y_offset) * xsize + x0;
                     &data[start..start + gw]
                 },
                 gw,
@@ -403,7 +489,7 @@ pub(super) fn tokenize_channel_with_wp(
             AlphaPlane::F32(data) => tokenize_plane_rows(
                 ctx,
                 |gy| {
-                    let start = (y0 + gy) * xsize + x0;
+                    let start = (y0 + gy - alpha_y_offset) * xsize + x0;
                     &data[start..start + gw]
                 },
                 gw,

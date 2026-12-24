@@ -494,6 +494,35 @@ impl ArithmeticFrame {
 
 /// Parses a complete JPEG file into a [`JpegData`].
 pub(crate) fn parse_jpeg(data: &[u8]) -> Result<JpegData, JpegError> {
+    parse_jpeg_impl(data, false).map(|(jpg, _)| jpg)
+}
+
+/// Everything needed to decode the (first) scan later, band by band:
+/// where its entropy data starts and the tables it was coded with.
+#[derive(Clone)]
+pub(crate) struct ScanCursor {
+    pub(crate) entropy_start: usize,
+    pub(crate) scan: JpegScanInfo,
+    dc_tables: [HuffTable; 4],
+    ac_tables: [HuffTable; 4],
+}
+
+/// Parses a JPEG's markers and metadata without decoding any scan:
+/// component coefficient planes are left empty. The returned cursor
+/// decodes the first scan in bands (see [`BandDecoder`]); further scans
+/// are recorded in `scan_info` but not decoded, so callers can gate on
+/// them. Trailing segments and tail data are captured exactly as
+/// [`parse_jpeg`] captures them, for JPEG reconstruction.
+pub(crate) fn parse_jpeg_header(data: &[u8]) -> Result<(JpegData, ScanCursor), JpegError> {
+    let (jpg, cursor) = parse_jpeg_impl(data, true)?;
+    let cursor = cursor.ok_or(JpegError::UnexpectedMarker(M_SOS))?;
+    Ok((jpg, cursor))
+}
+
+fn parse_jpeg_impl(
+    data: &[u8],
+    header_only: bool,
+) -> Result<(JpegData, Option<ScanCursor>), JpegError> {
     if data.len() < 2 || data[0] != 0xFF || data[1] != M_SOI {
         return Err(JpegError::NotAJpeg);
     }
@@ -510,6 +539,7 @@ pub(crate) fn parse_jpeg(data: &[u8]) -> Result<JpegData, JpegError> {
     let mut arithmetic: Option<ArithmeticFrame> = None;
     // DAC segments may precede the frame header.
     let mut pending_dac = Vec::new();
+    let mut cursor: Option<ScanCursor> = None;
     let mut pos = 2usize;
 
     loop {
@@ -551,7 +581,7 @@ pub(crate) fn parse_jpeg(data: &[u8]) -> Result<JpegData, JpegError> {
                         quant_idx: [None; MAX_COMPONENTS],
                     });
                 }
-                pos = process_sof(data, pos, &mut jpg)?;
+                pos = process_sof(data, pos, &mut jpg, !header_only)?;
             }
             M_DAC => {
                 if let Some(frame) = &mut arithmetic {
@@ -573,14 +603,28 @@ pub(crate) fn parse_jpeg(data: &[u8]) -> Result<JpegData, JpegError> {
                     return Err(JpegError::UnexpectedMarker(marker));
                 }
                 seen_sos = true;
-                pos = process_sos(
-                    data,
-                    pos,
-                    &mut jpg,
-                    &dc_tables,
-                    &ac_tables,
-                    arithmetic.as_mut(),
-                )?;
+                if header_only {
+                    let (scan, entropy_start) = process_sos_header(data, pos, &jpg)?;
+                    if cursor.is_none() {
+                        cursor = Some(ScanCursor {
+                            entropy_start,
+                            scan: scan.clone(),
+                            dc_tables: dc_tables.clone(),
+                            ac_tables: ac_tables.clone(),
+                        });
+                    }
+                    jpg.scan_info.push(scan);
+                    pos = find_scan_end(data, entropy_start)?;
+                } else {
+                    pos = process_sos(
+                        data,
+                        pos,
+                        &mut jpg,
+                        &dc_tables,
+                        &ac_tables,
+                        arithmetic.as_mut(),
+                    )?;
+                }
             }
             0xE0..=0xEF => pos = capture_segment(data, pos, marker, &mut jpg.app_data)?,
             M_COM => pos = capture_segment(data, pos, marker, &mut jpg.com_data)?,
@@ -599,9 +643,14 @@ pub(crate) fn parse_jpeg(data: &[u8]) -> Result<JpegData, JpegError> {
         return Err(JpegError::UnexpectedMarker(M_SOS));
     }
     if let Some(frame) = arithmetic {
-        frame.finish(&mut jpg)?;
         jpg.is_arithmetic = true;
-        return Ok(jpg);
+        if header_only {
+            // The caller gates arithmetic input out; the quant-table
+            // rewriting in `finish` is only for reconstruction.
+            return Ok((jpg, cursor));
+        }
+        frame.finish(&mut jpg)?;
+        return Ok((jpg, cursor));
     }
     if jpg.huffman_code.is_empty() {
         return Err(JpegError::BadTable("Huffman"));
@@ -640,7 +689,27 @@ pub(crate) fn parse_jpeg(data: &[u8]) -> Result<JpegData, JpegError> {
         jpg.components[i].quant_idx = resolved as u32;
     }
 
-    Ok(jpg)
+    Ok((jpg, cursor))
+}
+
+/// Position of the marker terminating the entropy-coded segment that
+/// starts at `start`: the first `FF` not followed by a stuffed `00`, a
+/// fill `FF`, or a restart marker.
+fn find_scan_end(data: &[u8], mut pos: usize) -> Result<usize, JpegError> {
+    loop {
+        if pos + 1 >= data.len() {
+            return Err(JpegError::Truncated);
+        }
+        if data[pos] == 0xFF {
+            match data[pos + 1] {
+                0x00 | 0xD0..=0xD7 => pos += 2,
+                0xFF => pos += 1,
+                _ => return Ok(pos),
+            }
+        } else {
+            pos += 1;
+        }
+    }
 }
 
 /// Reads a length-prefixed segment and stores it as
@@ -672,7 +741,12 @@ fn read_u16(data: &[u8], pos: usize) -> Result<u16, JpegError> {
     Ok(((data[pos] as u16) << 8) | data[pos + 1] as u16)
 }
 
-fn process_sof(data: &[u8], pos: usize, jpg: &mut JpegData) -> Result<usize, JpegError> {
+fn process_sof(
+    data: &[u8],
+    pos: usize,
+    jpg: &mut JpegData,
+    alloc_coeffs: bool,
+) -> Result<usize, JpegError> {
     let len = read_u16(data, pos)? as usize;
     let end = pos + len;
     if len < 8 || end > data.len() {
@@ -749,12 +823,14 @@ fn process_sof(data: &[u8], pos: usize, jpg: &mut JpegData) -> Result<usize, Jpe
     for c in jpg.components.iter_mut() {
         c.width_in_blocks = mcus_x * c.h_samp_factor;
         c.height_in_blocks = mcus_y * c.v_samp_factor;
-        let n = c
-            .width_in_blocks
-            .checked_mul(c.height_in_blocks)
-            .and_then(|b| b.checked_mul(DCT_BLOCK_SIZE))
-            .ok_or(JpegError::BadFrameHeader)?;
-        c.coeffs = vec![0i16; n];
+        if alloc_coeffs {
+            let n = c
+                .width_in_blocks
+                .checked_mul(c.height_in_blocks)
+                .and_then(|b| b.checked_mul(DCT_BLOCK_SIZE))
+                .ok_or(JpegError::BadFrameHeader)?;
+            c.coeffs = vec![0i16; n];
+        }
     }
     Ok(end)
 }
@@ -909,6 +985,29 @@ fn process_sos(
     ac_tables: &[HuffTable; 4],
     arithmetic: Option<&mut ArithmeticFrame>,
 ) -> Result<usize, JpegError> {
+    let (mut scan, p) = process_sos_header(data, pos, jpg)?;
+    let end = pos + read_u16(data, pos)? as usize;
+    let next = match arithmetic {
+        Some(frame) => {
+            if p != end || (jpg.is_progressive && scan.ss == 0 && scan.se != 0) {
+                return Err(JpegError::BadScanHeader);
+            }
+            frame.record_scan(jpg, &scan)?;
+            arith::decode_scan(data, p, jpg, &scan, &frame.conditioning)?
+        }
+        None => decode_scan(data, p, jpg, &mut scan, dc_tables, ac_tables)?,
+    };
+    jpg.scan_info.push(scan);
+    Ok(next)
+}
+
+/// Parses an SOS header, returning the scan description and the position
+/// where its entropy-coded segment starts.
+fn process_sos_header(
+    data: &[u8],
+    pos: usize,
+    jpg: &JpegData,
+) -> Result<(JpegScanInfo, usize), JpegError> {
     let len = read_u16(data, pos)? as usize;
     let end = pos + len;
     if len < 6 || end > data.len() {
@@ -971,18 +1070,7 @@ fn process_sos(
         return Err(JpegError::BadScanHeader);
     }
 
-    let next = match arithmetic {
-        Some(frame) => {
-            if p != end || (jpg.is_progressive && scan.ss == 0 && scan.se != 0) {
-                return Err(JpegError::BadScanHeader);
-            }
-            frame.record_scan(jpg, &scan)?;
-            arith::decode_scan(data, p, jpg, &scan, &frame.conditioning)?
-        }
-        None => decode_scan(data, p, jpg, &mut scan, dc_tables, ac_tables)?,
-    };
-    jpg.scan_info.push(scan);
-    Ok(next)
+    Ok((scan, p))
 }
 
 /// State carried across restart intervals.
@@ -997,6 +1085,182 @@ struct ScanState {
     block_scan_index: u32,
 }
 
+/// Unit grid of a scan: MCUs for an interleaved scan, the component's own
+/// blocks for a single-component (non-interleaved) one.
+fn scan_units(jpg: &JpegData, scan: &JpegScanInfo) -> (usize, usize) {
+    let max_h = jpg.max_h_samp();
+    let max_v = jpg.max_v_samp();
+    if scan.num_components == 1 {
+        let c = &jpg.components[scan.components[0].comp_idx as usize];
+        let bw = jpg.width.div_ceil(8 * (max_h / c.h_samp_factor));
+        let bh = jpg.height.div_ceil(8 * (max_v / c.v_samp_factor));
+        (bw, bh)
+    } else {
+        (
+            jpg.width.div_ceil(max_h * 8),
+            jpg.height.div_ceil(max_v * 8),
+        )
+    }
+}
+
+/// Resumable decoder for one Huffman scan, a band of unit rows at a time.
+///
+/// DC predictors, restart-interval countdown and the bit reader carry
+/// across bands, so decoding band by band yields exactly the coefficients
+/// (and padding bookkeeping) of a whole-scan decode. Coefficients land in
+/// the band slabs of the `JpegData` handed to [`Self::decode_band`]: each
+/// component's `coeffs` must hold the band's block rows, with
+/// `first_block_row` set to the band's top block row for that component.
+pub(crate) struct BandDecoder<'a> {
+    data: &'a [u8],
+    cursor: ScanCursor,
+    restart_interval: u32,
+    units_x: usize,
+    units_y: usize,
+    /// Next unit row to decode.
+    uy: usize,
+    br: BitReader<'a>,
+    state: ScanState,
+    units_until_restart: u32,
+    /// Padding bookkeeping for JPEG reconstruction, collected over the
+    /// whole scan (restart boundaries and the scan tail). For a sequential
+    /// scan this is all the bookkeeping there is: extra zero runs and
+    /// reset points only arise in progressive scans.
+    pub(crate) padding_bits: Vec<u8>,
+    pub(crate) has_zero_padding_bit: bool,
+    end_pos: Option<usize>,
+}
+
+impl<'a> BandDecoder<'a> {
+    pub(crate) fn new(data: &'a [u8], jpg: &JpegData, cursor: ScanCursor) -> Self {
+        let (units_x, units_y) = scan_units(jpg, &cursor.scan);
+        Self {
+            data,
+            br: BitReader::new(data, cursor.entropy_start),
+            restart_interval: jpg.restart_interval,
+            units_x,
+            units_y,
+            uy: 0,
+            state: ScanState {
+                dc_pred: [0; MAX_COMPONENTS],
+                // Starts "fresh", exactly as after a restart: the first
+                // end-of-block run in a scan has no predecessor and so is
+                // not a reset point.
+                eob_run: -1,
+                block_scan_index: 0,
+            },
+            units_until_restart: jpg.restart_interval,
+            padding_bits: Vec::new(),
+            has_zero_padding_bit: false,
+            end_pos: None,
+            cursor,
+        }
+    }
+
+    /// Position just past the entropy-coded segment, once done.
+    pub(crate) fn end_pos(&self) -> Option<usize> {
+        self.end_pos
+    }
+
+    /// Decodes up to `unit_rows` more unit rows into `jpg`'s band slabs.
+    /// Returns the number of unit rows decoded.
+    pub(crate) fn decode_band(
+        &mut self,
+        jpg: &mut JpegData,
+        unit_rows: usize,
+    ) -> Result<usize, JpegError> {
+        let rows = unit_rows.min(self.units_y - self.uy);
+        for _ in 0..rows {
+            self.decode_unit_row(jpg)?;
+            self.uy += 1;
+        }
+        if self.uy == self.units_y && self.end_pos.is_none() {
+            record_padding_into(
+                &mut self.padding_bits,
+                &mut self.has_zero_padding_bit,
+                &mut self.br,
+            );
+            self.end_pos = Some(self.br.byte_position());
+        }
+        Ok(rows)
+    }
+
+    fn decode_unit_row(&mut self, jpg: &mut JpegData) -> Result<(), JpegError> {
+        let uy = self.uy;
+        let ns = self.cursor.scan.num_components as usize;
+        for ux in 0..self.units_x {
+            if self.restart_interval > 0 && self.units_until_restart == 0 {
+                // Consume padding, then the RSTn marker itself.
+                record_padding_into(
+                    &mut self.padding_bits,
+                    &mut self.has_zero_padding_bit,
+                    &mut self.br,
+                );
+                let bpos = self.br.byte_position();
+                if bpos + 1 >= self.data.len() || self.data[bpos] != 0xFF {
+                    return Err(JpegError::BadEntropyData);
+                }
+                let m = self.data[bpos + 1];
+                if !(0xD0..=0xD7).contains(&m) {
+                    return Err(JpegError::BadEntropyData);
+                }
+                self.br = BitReader::new(self.data, bpos + 2);
+                self.state.dc_pred = [0; MAX_COMPONENTS];
+                self.state.eob_run = -1;
+                self.units_until_restart = self.restart_interval;
+            }
+
+            if ns == 1 {
+                let csi = self.cursor.scan.components[0];
+                decode_block(
+                    &mut self.br,
+                    jpg,
+                    &mut self.cursor.scan,
+                    &mut self.state,
+                    csi,
+                    csi.comp_idx as usize,
+                    ux,
+                    uy,
+                    &self.cursor.dc_tables,
+                    &self.cursor.ac_tables,
+                )?;
+                self.state.block_scan_index += 1;
+            } else {
+                for i in 0..ns {
+                    let csi = self.cursor.scan.components[i];
+                    let comp_idx = csi.comp_idx as usize;
+                    let (h, v) = {
+                        let c = &jpg.components[comp_idx];
+                        (c.h_samp_factor, c.v_samp_factor)
+                    };
+                    for by in 0..v {
+                        for bx in 0..h {
+                            decode_block(
+                                &mut self.br,
+                                jpg,
+                                &mut self.cursor.scan,
+                                &mut self.state,
+                                csi,
+                                comp_idx,
+                                ux * h + bx,
+                                uy * v + by,
+                                &self.cursor.dc_tables,
+                                &self.cursor.ac_tables,
+                            )?;
+                            self.state.block_scan_index += 1;
+                        }
+                    }
+                }
+            }
+
+            if self.restart_interval > 0 {
+                self.units_until_restart -= 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn decode_scan(
     data: &[u8],
     start: usize,
@@ -1005,91 +1269,20 @@ fn decode_scan(
     dc_tables: &[HuffTable; 4],
     ac_tables: &[HuffTable; 4],
 ) -> Result<usize, JpegError> {
-    let ns = scan.num_components as usize;
-    let max_h = jpg.max_h_samp();
-    let max_v = jpg.max_v_samp();
-    let mcus_x = jpg.width.div_ceil(max_h * 8);
-    let mcus_y = jpg.height.div_ceil(max_v * 8);
-
-    // A single-component scan is addressed in that component's own blocks,
-    // not in MCUs; the spec calls these "non-interleaved" scans.
-    let (units_x, units_y) = if ns == 1 {
-        let c = &jpg.components[scan.components[0].comp_idx as usize];
-        let bw = jpg.width.div_ceil(8 * (max_h / c.h_samp_factor));
-        let bh = jpg.height.div_ceil(8 * (max_v / c.v_samp_factor));
-        (bw, bh)
-    } else {
-        (mcus_x, mcus_y)
+    let cursor = ScanCursor {
+        entropy_start: start,
+        scan: scan.clone(),
+        dc_tables: dc_tables.clone(),
+        ac_tables: ac_tables.clone(),
     };
-
-    let mut br = BitReader::new(data, start);
-    let mut state = ScanState {
-        dc_pred: [0; MAX_COMPONENTS],
-        // Starts "fresh", exactly as after a restart: the first end-of-block
-        // run in a scan has no predecessor and so is not a reset point.
-        eob_run: -1,
-        block_scan_index: 0,
-    };
-    let restart_interval = jpg.restart_interval;
-    let mut units_until_restart = restart_interval;
-
-    for uy in 0..units_y {
-        for ux in 0..units_x {
-            if restart_interval > 0 && units_until_restart == 0 {
-                // Consume padding, then the RSTn marker itself.
-                record_padding(jpg, &mut br);
-                let bpos = br.byte_position();
-                if bpos + 1 >= data.len() || data[bpos] != 0xFF {
-                    return Err(JpegError::BadEntropyData);
-                }
-                let m = data[bpos + 1];
-                if !(0xD0..=0xD7).contains(&m) {
-                    return Err(JpegError::BadEntropyData);
-                }
-                br = BitReader::new(data, bpos + 2);
-                state.dc_pred = [0; MAX_COMPONENTS];
-                state.eob_run = -1;
-                units_until_restart = restart_interval;
-            }
-
-            if ns == 1 {
-                let csi = scan.components[0];
-                let comp_idx = csi.comp_idx as usize;
-                let bw = jpg.components[comp_idx].width_in_blocks;
-                let block = uy * bw + ux;
-                decode_block(
-                    &mut br, jpg, scan, &mut state, csi, comp_idx, block, dc_tables, ac_tables,
-                )?;
-                state.block_scan_index += 1;
-            } else {
-                for i in 0..ns {
-                    let csi = scan.components[i];
-                    let comp_idx = csi.comp_idx as usize;
-                    let (h, v, bw) = {
-                        let c = &jpg.components[comp_idx];
-                        (c.h_samp_factor, c.v_samp_factor, c.width_in_blocks)
-                    };
-                    for by in 0..v {
-                        for bx in 0..h {
-                            let block = (uy * v + by) * bw + ux * h + bx;
-                            decode_block(
-                                &mut br, jpg, scan, &mut state, csi, comp_idx, block, dc_tables,
-                                ac_tables,
-                            )?;
-                            state.block_scan_index += 1;
-                        }
-                    }
-                }
-            }
-
-            if restart_interval > 0 {
-                units_until_restart -= 1;
-            }
-        }
-    }
-
-    record_padding(jpg, &mut br);
-    Ok(br.byte_position())
+    let mut decoder = BandDecoder::new(data, jpg, cursor);
+    decoder.decode_band(jpg, usize::MAX)?;
+    // Progressive bookkeeping collected along the way.
+    let end_pos = decoder.end_pos().expect("whole scan decoded");
+    *scan = decoder.cursor.scan;
+    jpg.padding_bits.extend(decoder.padding_bits);
+    jpg.has_zero_padding_bit |= decoder.has_zero_padding_bit;
+    Ok(end_pos)
 }
 
 /// Captures the bits padding the tail of an entropy-coded segment.
@@ -1097,17 +1290,16 @@ fn decode_scan(
 /// The standard pads with 1-bits, so reconstruction regenerates an all-ones
 /// fill by default. Bits are always accumulated but only transmitted when a
 /// group deviates, which is what `has_zero_padding_bit` records.
-fn record_padding(jpg: &mut JpegData, br: &mut BitReader<'_>) {
+fn record_padding_into(padding_bits: &mut Vec<u8>, has_zero: &mut bool, br: &mut BitReader<'_>) {
     let (n, bits) = br.padding_bits();
     if n == 0 {
         return;
     }
     let all_ones = (1u32 << n) - 1;
     if bits != all_ones {
-        jpg.has_zero_padding_bit = true;
+        *has_zero = true;
     }
-    jpg.padding_bits
-        .extend((0..n).rev().map(|i| ((bits >> i) & 1) as u8));
+    padding_bits.extend((0..n).rev().map(|i| ((bits >> i) & 1) as u8));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1118,17 +1310,18 @@ fn decode_block(
     state: &mut ScanState,
     csi: JpegComponentScanInfo,
     comp_idx: usize,
-    block: usize,
+    bx: usize,
+    by: usize,
     dc_tables: &[HuffTable; 4],
     ac_tables: &[HuffTable; 4],
 ) -> Result<(), JpegError> {
     let comp = &jpg.components[comp_idx];
-    let nblocks = comp.width_in_blocks * comp.height_in_blocks;
-    if block >= nblocks {
+    if bx >= comp.width_in_blocks || by >= comp.height_in_blocks {
         return Err(JpegError::BadEntropyData);
     }
     let is_progressive = jpg.is_progressive;
-    let base = block * DCT_BLOCK_SIZE;
+    // `coeffs` may hold only a band slab (see `first_block_row`).
+    let base = ((by - comp.first_block_row) * comp.width_in_blocks + bx) * DCT_BLOCK_SIZE;
     // One bounds check for the whole block instead of one per coefficient; this
     // loop is the hot path of every scan.
     let coeffs: &mut [i16] = &mut jpg.components[comp_idx].coeffs[base..base + DCT_BLOCK_SIZE];

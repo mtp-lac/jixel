@@ -122,57 +122,120 @@ pub(crate) fn account_matrix_headers(
     group_coords: &[(usize, usize)],
     dc_datas: &mut [DcGroupData],
 ) {
-    let header = MatrixHeaderCost::new(ctx.matrices());
-    let custom = header.custom_mask();
-    if custom & !1 == 0 || !ctx.speed.effort().square_merges {
+    let Some(mut accounting) = MatrixHeaderAccounting::new(ctx) else {
         return;
+    };
+    accounting.add_band(
+        ctx,
+        scratch,
+        opsin,
+        distance,
+        scale,
+        x_qm_scale,
+        group_coords,
+        dc_datas,
+        0..dc_datas.len(),
+    );
+    accounting.finish(distance, dc_datas);
+}
+
+/// [`account_matrix_headers`] fed one band of DC groups at a time, for
+/// the chunked encoder: sites are scored against each band's opsin slab
+/// as the band is set up, the scored regions retained, and the table
+/// choice made once every band has been seen. Bands must arrive in
+/// raster order; the accounting is then the whole-image one, including
+/// the per-family early pin when the unavoidable loss passes the fee.
+pub(crate) struct MatrixHeaderAccounting {
+    header: MatrixHeaderCost,
+    custom: u16,
+    used: u16,
+    pinned: u16,
+    unavoidable_loss: [f64; 13],
+    regions: [Vec<Region>; 13],
+}
+
+impl MatrixHeaderAccounting {
+    pub(crate) fn new(ctx: &EncodingContext) -> Option<Self> {
+        let header = MatrixHeaderCost::new(ctx.matrices());
+        let custom = header.custom_mask();
+        if custom & !1 == 0 || !ctx.speed.effort().square_merges {
+            return None;
+        }
+        Some(Self {
+            header,
+            custom,
+            used: 0,
+            pinned: 0,
+            unavoidable_loss: [0.0; 13],
+            regions: std::array::from_fn(|_| Vec::new()),
+        })
     }
-    let mut used = 0;
-    let mut sites: [Vec<(usize, usize, usize, u8)>; 13] = std::array::from_fn(|_| Vec::new());
-    for (dc, data) in dc_datas.iter().enumerate() {
-        for (bx, by, strategy) in data.ac_strategy.iter_first_blocks() {
-            if let Some(slot) = quant_table_slot_of(strategy)
-                && custom & (1 << slot) != 0
-            {
-                used |= 1 << slot;
-                if slot != 0 {
-                    sites[slot].push((dc, bx, by, strategy));
+
+    /// Score the sites of DC groups `dc_range` against `opsin` (the
+    /// whole image, or a band slab holding those groups' rows).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_band(
+        &mut self,
+        ctx: &EncodingContext,
+        scratch: &mut CoderScratch,
+        opsin: &Image3F,
+        distance: f32,
+        scale: f32,
+        x_qm_scale: u32,
+        group_coords: &[(usize, usize)],
+        dc_datas: &[DcGroupData],
+        dc_range: std::ops::Range<usize>,
+    ) {
+        let custom = self.custom;
+        let mut sites: [Vec<(usize, usize, usize, u8)>; 13] = std::array::from_fn(|_| Vec::new());
+        for dc in dc_range {
+            for (bx, by, strategy) in dc_datas[dc].ac_strategy.iter_first_blocks() {
+                if let Some(slot) = quant_table_slot_of(strategy)
+                    && custom & (1 << slot) != 0
+                {
+                    self.used |= 1 << slot;
+                    if slot != 0 {
+                        sites[slot].push((dc, bx, by, strategy));
+                    }
                 }
             }
         }
-    }
-    // DCT8 is the terminal fallback. Existing DCT8 blocks remain fixed.
-    if used & !1 == 0 {
-        return;
-    }
-    let qm_mult_x = 1.25f32.powf(x_qm_scale as f32 - 2.0);
-    let dc_ref = &*dc_datas;
-    static FAMILIES: [usize; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 12];
-    let families = ctx
-        .thread_pool
-        .steal_map(scratch, FAMILIES.len(), |index, scratch| {
-            let slot = FAMILIES[index];
-            let mut regions = Vec::new();
-            let mut unavoidable_loss = 0.0;
-            for &(dc, bx, by, strategy) in &sites[slot] {
-                let data = &dc_ref[dc];
-                let (gx, gy) = group_coords[dc];
-                let width = AcStrategyImage::covered_blocks_x_of(strategy);
-                let height = AcStrategyImage::covered_blocks_y_of(strategy);
-                let score = |scratch: &mut CoderScratch, s, x, y| {
-                    let px = gx * crate::frame::K_DC_GROUP_DIM + x * 8;
-                    let py = gy * crate::frame::K_DC_GROUP_DIM + y * 8;
-                    // The incumbent keeps its merged quantizer; an alternative
-                    // would get the selection's merge of the per-block field.
-                    let q = if s == strategy || width * height == 1 {
-                        data.raw_quant_field.row(y)[x]
-                    } else {
-                        merged_quant(data, s, x, y, distance)
-                    };
-                    let qac = scale * q as f32;
-                    let cmap = cmap_factors(ctx.cfl_frame(), &data.ytox_map, &data.ytob_map, x, y);
-                    let cost =
-                        if matches!(s, STRATEGY_DCT64X64 | STRATEGY_DCT64X32 | STRATEGY_DCT32X64) {
+        let qm_mult_x = 1.25f32.powf(x_qm_scale as f32 - 2.0);
+        let header = &self.header;
+        let pinned = self.pinned;
+        let unavoidable = self.unavoidable_loss;
+        static FAMILIES: [usize; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 12];
+        let families = ctx
+            .thread_pool
+            .steal_map(scratch, FAMILIES.len(), |index, scratch| {
+                let slot = FAMILIES[index];
+                let mut regions = Vec::new();
+                let mut unavoidable_loss = unavoidable[slot];
+                if pinned & (1 << slot) != 0 {
+                    return (1 << slot, regions, unavoidable_loss);
+                }
+                for &(dc, bx, by, strategy) in &sites[slot] {
+                    let data = &dc_datas[dc];
+                    let (gx, gy) = group_coords[dc];
+                    let width = AcStrategyImage::covered_blocks_x_of(strategy);
+                    let height = AcStrategyImage::covered_blocks_y_of(strategy);
+                    let score = |scratch: &mut CoderScratch, s, x, y| {
+                        let px = gx * crate::frame::K_DC_GROUP_DIM + x * 8;
+                        let py = gy * crate::frame::K_DC_GROUP_DIM + y * 8;
+                        // The incumbent keeps its merged quantizer; an alternative
+                        // would get the selection's merge of the per-block field.
+                        let q = if s == strategy || width * height == 1 {
+                            data.raw_quant_field.row(y)[x]
+                        } else {
+                            merged_quant(data, s, x, y, distance)
+                        };
+                        let qac = scale * q as f32;
+                        let cmap =
+                            cmap_factors(ctx.cfl_frame(), &data.ytox_map, &data.ytob_map, x, y);
+                        let cost = if matches!(
+                            s,
+                            STRATEGY_DCT64X64 | STRATEGY_DCT64X32 | STRATEGY_DCT32X64
+                        ) {
                             strategy_cost64(
                                 ctx, scratch, s, opsin, px, py, qac, qm_mult_x, META_R, distance,
                                 cmap,
@@ -183,99 +246,118 @@ pub(crate) fn account_matrix_headers(
                                 cmap,
                             )
                         };
-                    f64::from(cost) / f64::from(RD_LAMBDA)
-                };
-                let incumbent = score(scratch, strategy, bx, by);
-                let mut alternatives = vec![Alternative {
-                    strategy,
-                    required: 1 << slot,
-                    loss_bits: 0.0,
-                }];
-                for candidate in [
-                    STRATEGY_DCT,
-                    STRATEGY_DCT16X8,
-                    STRATEGY_DCT8X16,
-                    STRATEGY_DCT16X16,
-                    STRATEGY_DCT32X16,
-                    STRATEGY_DCT16X32,
-                    STRATEGY_DCT32X32,
-                    STRATEGY_DCT64X32,
-                    STRATEGY_DCT32X64,
-                ] {
-                    let cx = AcStrategyImage::covered_blocks_x_of(candidate);
-                    let cy = AcStrategyImage::covered_blocks_y_of(candidate);
-                    if cx > width
-                        || cy > height
-                        || (cx * cy >= width * height && candidate != STRATEGY_DCT)
-                        || (!SearchScope::for_speed(ctx.speed).rectangles() && cx != cy)
-                    {
-                        continue;
-                    }
-                    let mut cost = 0.0;
-                    for y in (by..by + height).step_by(cy) {
-                        for x in (bx..bx + width).step_by(cx) {
-                            cost += score(scratch, candidate, x, y);
+                        f64::from(cost) / f64::from(RD_LAMBDA)
+                    };
+                    let incumbent = score(scratch, strategy, bx, by);
+                    let mut alternatives = vec![Alternative {
+                        strategy,
+                        required: 1 << slot,
+                        loss_bits: 0.0,
+                    }];
+                    for candidate in [
+                        STRATEGY_DCT,
+                        STRATEGY_DCT16X8,
+                        STRATEGY_DCT8X16,
+                        STRATEGY_DCT16X16,
+                        STRATEGY_DCT32X16,
+                        STRATEGY_DCT16X32,
+                        STRATEGY_DCT32X32,
+                        STRATEGY_DCT64X32,
+                        STRATEGY_DCT32X64,
+                    ] {
+                        let cx = AcStrategyImage::covered_blocks_x_of(candidate);
+                        let cy = AcStrategyImage::covered_blocks_y_of(candidate);
+                        if cx > width
+                            || cy > height
+                            || (cx * cy >= width * height && candidate != STRATEGY_DCT)
+                            || (!SearchScope::for_speed(ctx.speed).rectangles() && cx != cy)
+                        {
+                            continue;
+                        }
+                        let mut cost = 0.0;
+                        for y in (by..by + height).step_by(cy) {
+                            for x in (bx..bx + width).step_by(cx) {
+                                cost += score(scratch, candidate, x, y);
+                            }
+                        }
+                        if cost.is_finite() && incumbent.is_finite() {
+                            alternatives.push(Alternative {
+                                strategy: candidate,
+                                required: quant_table_slot_of(candidate).map_or(0, |s| 1 << s)
+                                    & custom,
+                                // Preserve earlier perceptual decisions unless a real
+                                // header saving pays for changing them. Negative local
+                                // model deltas cannot subsidize losses elsewhere.
+                                loss_bits: (cost - incumbent).max(0.0),
+                            });
                         }
                     }
-                    if cost.is_finite() && incumbent.is_finite() {
-                        alternatives.push(Alternative {
-                            strategy: candidate,
-                            required: quant_table_slot_of(candidate).map_or(0, |s| 1 << s) & custom,
-                            // Preserve earlier perceptual decisions unless a real
-                            // header saving pays for changing them. Negative local
-                            // model deltas cannot subsidize losses elsewhere.
-                            loss_bits: (cost - incumbent).max(0.0),
-                        });
+                    unavoidable_loss += alternatives[1..]
+                        .iter()
+                        .map(|a| a.loss_bits)
+                        .fold(f64::INFINITY, f64::min);
+                    // A lower bound already exceeds this family's entire possible
+                    // fee, including the all-default transition. No table combination
+                    // can profitably remove it, so stop scoring its alternatives.
+                    if unavoidable_loss > (header.payload[slot] + 17 * 3) as f64 {
+                        return (1 << slot, Vec::new(), unavoidable_loss);
                     }
+                    regions.push(Region {
+                        dc,
+                        bx,
+                        by,
+                        width,
+                        height,
+                        alternatives,
+                    });
                 }
-                unavoidable_loss += alternatives[1..]
-                    .iter()
-                    .map(|a| a.loss_bits)
-                    .fold(f64::INFINITY, f64::min);
-                // A lower bound already exceeds this family's entire possible
-                // fee, including the all-default transition. No table combination
-                // can profitably remove it, so stop scoring its alternatives.
-                if unavoidable_loss > (header.payload[slot] + 17 * 3) as f64 {
-                    return (1 << slot, Vec::new());
-                }
-                regions.push(Region {
-                    dc,
-                    bx,
-                    by,
-                    width,
-                    height,
-                    alternatives,
-                });
+                (0, regions, unavoidable_loss)
+            });
+        for (index, (fixed, candidates, loss)) in families.into_iter().enumerate() {
+            let slot = FAMILIES[index];
+            if fixed != 0 {
+                self.pinned |= fixed;
+                self.regions[slot].clear();
+            } else {
+                self.regions[slot].extend(candidates);
             }
-            (0, regions)
-        });
-    let mut pinned = used & 1;
-    let mut regions = Vec::new();
-    for (fixed, candidates) in families {
-        pinned |= fixed;
-        regions.extend(candidates);
-    }
-    let allowed = choose_tables(&header, used, pinned, &regions);
-    if allowed == used {
-        return;
-    }
-    for region in regions {
-        let chosen = best_alternative(&region.alternatives, allowed).unwrap();
-        // A kept incumbent keeps the refined quantizer it was priced with.
-        if chosen.strategy == region.alternatives[0].strategy {
-            continue;
+            self.unavoidable_loss[slot] = loss;
         }
-        let cx = AcStrategyImage::covered_blocks_x_of(chosen.strategy);
-        let cy = AcStrategyImage::covered_blocks_y_of(chosen.strategy);
-        let data = &mut dc_datas[region.dc];
-        let split = region.width * region.height > 1;
-        for y in (region.by..region.by + region.height).step_by(cy) {
-            for x in (region.bx..region.bx + region.width).step_by(cx) {
-                data.ac_strategy.set_first(x, y, chosen.strategy);
-                if split {
-                    let q = merged_quant(data, chosen.strategy, x, y, distance);
-                    for row in y..y + cy {
-                        data.raw_quant_field.row_mut(row)[x..x + cx].fill(q);
+    }
+
+    /// Choose the table set and re-tile the regions it demotes.
+    pub(crate) fn finish(self, distance: f32, dc_datas: &mut [DcGroupData]) {
+        // DCT8 is the terminal fallback. Existing DCT8 blocks remain fixed.
+        if self.used & !1 == 0 {
+            return;
+        }
+        let pinned = self.pinned | (self.used & 1);
+        let mut regions = Vec::new();
+        for slot_regions in self.regions {
+            regions.extend(slot_regions);
+        }
+        let allowed = choose_tables(&self.header, self.used, pinned, &regions);
+        if allowed == self.used {
+            return;
+        }
+        for region in regions {
+            let chosen = best_alternative(&region.alternatives, allowed).unwrap();
+            // A kept incumbent keeps the refined quantizer it was priced with.
+            if chosen.strategy == region.alternatives[0].strategy {
+                continue;
+            }
+            let cx = AcStrategyImage::covered_blocks_x_of(chosen.strategy);
+            let cy = AcStrategyImage::covered_blocks_y_of(chosen.strategy);
+            let data = &mut dc_datas[region.dc];
+            let split = region.width * region.height > 1;
+            for y in (region.by..region.by + region.height).step_by(cy) {
+                for x in (region.bx..region.bx + region.width).step_by(cx) {
+                    data.ac_strategy.set_first(x, y, chosen.strategy);
+                    if split {
+                        let q = merged_quant(data, chosen.strategy, x, y, distance);
+                        for row in y..y + cy {
+                            data.raw_quant_field.row_mut(row)[x..x + cx].fill(q);
+                        }
                     }
                 }
             }

@@ -630,7 +630,11 @@ impl Footprint {
             && self.height <= plane.ysize().saturating_sub(self.y)
         {
             let stride = plane.xsize();
-            return (&plane.as_slice()[self.y * stride + self.x..], stride);
+            // Band slabs store only their rows; index from the slab top.
+            return (
+                &plane.as_slice()[(self.y - plane.y_offset()) * stride + self.x..],
+                stride,
+            );
         }
         let n = self.width * self.height;
         crate::ac_strategy::gather_pixels(

@@ -49,6 +49,13 @@ fn write_toc(
         None => w.write(1, 0),
     }
     w.zero_pad_to_byte();
+    write_toc_sizes(sizes, w);
+}
+
+/// The TOC size entries alone, byte-aligned at the end. Split from
+/// [`write_toc`] for streamed output, where the permutation flag travels
+/// with the header chunk and the sizes form the next chunk.
+pub(crate) fn write_toc_sizes(sizes: &[usize], w: &mut BitWriter) {
     let k_bits = [10usize, 14, 22, 30];
     for &s in sizes {
         let mut offset: usize = 0;

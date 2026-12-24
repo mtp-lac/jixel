@@ -78,6 +78,30 @@ fn header_metadata(jpeg: &[u8]) -> Option<&[u8]> {
     }
 }
 
+/// Whether the primary carries (or claims) a binary Ultra HDR gain map:
+/// the ISO APP2 version marker, or a secondary JPEG with ISO metadata in
+/// the tail. The chunked encoder gates these out instead of carrying
+/// them over.
+pub(super) fn has_gain_map(primary: &JpegData) -> bool {
+    let primary_version = primary.app_data.iter().any(|app| {
+        app.first() == Some(&0xE2)
+            && app
+                .get(3..)
+                .and_then(|payload| payload.strip_prefix(ISO_TAG))
+                .is_some_and(|metadata| metadata.len() <= 4)
+    });
+    if primary_version {
+        return true;
+    }
+    primary
+        .tail_data
+        .array_windows::<2>()
+        .position(|bytes| *bytes == [0xFF, 0xD8])
+        .map(|start| &primary.tail_data[start..])
+        .and_then(header_metadata)
+        .is_some()
+}
+
 pub(super) fn encode_gain_map(
     primary: &JpegData,
     orientation: Orientation,

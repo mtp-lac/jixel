@@ -1650,6 +1650,182 @@ where
 /// losses and ties under 0.002).
 const TEMPLATE_MIN_SAVED_SHARE: f64 = 0.002;
 
+/// Chunked (band-streamed) lossy VarDCT encoding of interleaved 8-bit
+/// RGB samples: the bounded-memory counterpart of [`encode_image`] at
+/// [`Speed::Fast`] and below.
+///
+/// The image is encoded in horizontal bands of `band_rows` rows
+/// (rounded up to a multiple of 2048, one DC-group row) over the
+/// caller-owned input, and the output streams to `out` as a JXL
+/// container of `jxlp` boxes in counter order: header, TOC, LfGlobal,
+/// one chunk per DC group, HfGlobal, one chunk per AC group, then any
+/// EXIF/XMP boxes. Peak memory is bounded by one band of XYB planes
+/// plus the retained per-DC-group data (quant DC, quant field,
+/// transform layout, CfL maps: well under a byte per pixel), the
+/// winning DC plan's tokens (under a byte per pixel) and the
+/// entropy-code histograms, independent of image height. The price is
+/// several re-tokenize passes over the input instead of one.
+///
+/// Statistics are exact, as in the one-shot encoder at the same tier:
+/// coefficient orders and RDOQ prices at Fast, entropy-code clustering,
+/// hybrid-uint selection, ANS refinement and context-map smoothing all
+/// see whole-image histograms gathered band by band, and the DC
+/// entropy plan (static/learned/MA context-tree arms and the
+/// weighted-predictor preset race) runs on the retained per-DC-group
+/// data with only the winning candidate's DC/metadata tokens kept.
+/// Dropped against one-shot, a documented rate-only loss: the
+/// whole-image arm races (bi-level/few-level exact coding, palette
+/// arms), so flat or two-color content codes as plain VarDCT here.
+///
+/// Supported subset; anything else is rejected with
+/// [`EncodeError::Unsupported`] before any byte is written: speed
+/// UltraFast..=Fast, XYB coding, single pass, scanline group order,
+/// no alpha or extra channels (this entry is RGB only), no patches,
+/// splines, dots, grain, ink/vector/crop layers, glyph templates,
+/// progressive DC, lossy-modular arm, upsampling or gain map, and
+/// default tone-mapping fields other than `intensity_target`.
+/// `distance`, `color_encoding`, `icc_profile`, `exif`, `xmp`,
+/// `brotli_compression`, `orientation`, `intensity_target`, `arbiter`
+/// and `num_threads` behave as in [`encode_image`].
+pub fn encode_image_chunked<W: std::io::Write>(
+    input: &[u8],
+    width: usize,
+    height: usize,
+    config: &EncodeConfig,
+    band_rows: usize,
+    out: &mut W,
+) -> Result<(), EncodeError> {
+    if config.gain_map.is_some() {
+        return Err(EncodeError::Unsupported(
+            "chunked VarDCT does not support gain maps",
+        ));
+    }
+    // The preparing step of `with_prepared_config` without its gain-map
+    // half (gated above): a describable ICC becomes the color-encoding
+    // enum instead of an embedded profile.
+    if let Some(intent) = describable_icc(config, IccTarget::Rgb) {
+        let mut inner = config.clone();
+        inner.icc_profile = None;
+        inner.color_encoding.rendering_intent = intent;
+        return crate::frame::encode_image_chunked(input, width, height, &inner, band_rows, out);
+    }
+    crate::frame::encode_image_chunked(input, width, height, config, band_rows, out)
+}
+
+/// Chunked (band-streamed) lossless encoding of interleaved 8-bit RGB
+/// (`alpha` false) or RGBA (`alpha` true) samples: the bounded-memory
+/// counterpart of [`encode_image`] / [`encode_image_with_alpha`] with
+/// `config.lossless` set, at [`Speed::Fast`] and below.
+///
+/// The image is encoded in horizontal bands of `band_rows` rows (rounded
+/// up to a multiple of 256, one AC-group row; the modular DC structure
+/// needs no taller band) over the caller-owned input, and the output
+/// streams to `out` as a JXL container of `jxlp` boxes in counter order:
+/// header, TOC, DC global, one chunk per DC group, AC global, one chunk
+/// per AC group, then any EXIF/XMP boxes. Peak memory is one band of
+/// planes plus one band of group token streams and the retained group
+/// palettes (at most 256 colors per group), independent of image
+/// height. The price is several re-tokenize passes over the input
+/// instead of one, plus a sizing pass per eligible candidate.
+///
+/// Three candidate frames race on their exact sized codestream bytes:
+/// the one-shot encoder's flat arm at the same tier, its per-group
+/// palette frame (each 256x256 group of at most 256 colors priced
+/// against its plain channels, index orders raced), and, at Fast, the
+/// level-compacted flat frame for channels whose levels leave gaps.
+/// Each candidate is exact: fixed predictors, default
+/// weighted-predictor parameters, the RCT ranking over its sampled rows,
+/// WP-bucketed contexts at Fast, and one global entropy code from exact
+/// whole-image token histograms gathered band by band. Gray-content and
+/// constant-alpha detection are exact, so the reassembled codestream
+/// does not depend on `band_rows`, and the winner is never larger than
+/// the flat frame alone. A photographic image declines the palette
+/// census per group within its first rows and pays only that census (and
+/// a sampled level histogram at Fast) over the flat encode. Dropped
+/// against one-shot, a documented rate-only loss: the one-plane learned
+/// tree, so gray content with long runs can code slightly larger here
+/// than in one-shot lossless at Fast (still pixel-exact, and denser than
+/// [`crate::encode_fast_lossless_chunked`] on photographic content).
+///
+/// Supported subset; anything else is rejected with
+/// [`EncodeError::Unsupported`] before any byte is written: a lossless
+/// config at speed UltraFast..=Fast, no progressive (Squeeze) frame, no
+/// patches, no near-lossless quantization, no upsampling, no gain map.
+/// `color_encoding`, `icc_profile`, `exif`, `xmp`, `brotli_compression`,
+/// `orientation`, the tone-mapping fields, `decoding_speed` and
+/// `num_threads` behave as in [`encode_image`]; fields that only steer
+/// lossy frames (`distance` apart from its validation, `arbiter`,
+/// `grain`, `coding_transform`, `group_order`, the layer and template
+/// switches, and the rest) are ignored, as one-shot lossless ignores
+/// them.
+pub fn encode_lossless_chunked<W: std::io::Write>(
+    input: &[u8],
+    width: usize,
+    height: usize,
+    alpha: bool,
+    config: &EncodeConfig,
+    band_rows: usize,
+    out: &mut W,
+) -> Result<(), EncodeError> {
+    fn reject(message: &'static str) -> Result<(), EncodeError> {
+        Err(EncodeError::Unsupported(message))
+    }
+    if band_rows == 0 {
+        return reject("chunked lossless band_rows must be nonzero");
+    }
+    if !config.lossless {
+        return reject("chunked lossless requires a lossless config");
+    }
+    if !matches!(
+        config.speed,
+        Speed::UltraFast | Speed::Fastest | Speed::Fast
+    ) {
+        return reject("chunked lossless supports speed Fast and below");
+    }
+    if config.progressive {
+        return reject("chunked lossless does not support progressive frames");
+    }
+    if config.patches {
+        return reject("chunked lossless does not support patches");
+    }
+    if config.near_lossless > 0 {
+        return reject("chunked lossless does not support near-lossless quantization");
+    }
+    if config.upsampling {
+        return reject("chunked lossless does not support upsampling");
+    }
+    if config.gain_map.is_some() {
+        return reject("chunked lossless does not support gain maps");
+    }
+    if width == 0 || height == 0 {
+        return Err(EncodeError::EmptyImage);
+    }
+    let expected = checked_buffer_size::<u8>(width, height, if alpha { 4 } else { 3 })?;
+    if input.len() != expected {
+        return Err(EncodeError::InputSizeMismatch {
+            expected,
+            actual: input.len(),
+        });
+    }
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(EncodeError::DimensionTooLarge { width, height });
+    }
+    if !config.distance.is_finite() || config.distance <= 0.0 {
+        return Err(EncodeError::InvalidDistance(config.distance));
+    }
+    // The preparing step of `with_prepared_config` without its gain-map
+    // half (gated above): a describable ICC becomes the color-encoding
+    // enum instead of an embedded profile.
+    if let Some(intent) = describable_icc(config, IccTarget::Rgb) {
+        let mut inner = config.clone();
+        inner.icc_profile = None;
+        inner.color_encoding.rendering_intent = intent;
+        return encode_lossless_chunked(input, width, height, alpha, &inner, band_rows, out);
+    }
+    let band_rows = band_rows.div_ceil(256) * 256;
+    crate::lossless::ChunkedLossless::new(input, width, height, alpha, config, band_rows).run(out)
+}
+
 /// Encode interleaved 8-bit RGB samples. Lossy encoding interprets the samples
 /// using `config.color_encoding`; the default is sRGB.
 pub fn encode_image(
@@ -5654,7 +5830,7 @@ fn write_size(size: u32, w: &mut BitWriter) {
     unreachable!("dimension was bounds-checked against MAX_DIMENSION");
 }
 
-fn write_size_header(xsize: usize, ysize: usize, w: &mut BitWriter) {
+pub(crate) fn write_size_header(xsize: usize, ysize: usize, w: &mut BitWriter) {
     assert!(
         xsize <= MAX_DIMENSION && ysize <= MAX_DIMENSION,
         "image too large: max dimension is {MAX_DIMENSION}"
@@ -5798,7 +5974,7 @@ pub(crate) enum IccTarget {
 /// its color encoding on an XYB encode, so the header can carry the enum
 /// instead (see [`crate::icc_match`]). Lossless and non-XYB encodes keep
 /// their profile: their samples are in the profile's own space.
-fn describable_icc(config: &EncodeConfig, target: IccTarget) -> Option<RenderingIntent> {
+pub(crate) fn describable_icc(config: &EncodeConfig, target: IccTarget) -> Option<RenderingIntent> {
     let grayscale = match target {
         IccTarget::Rgb => false,
         IccTarget::Gray => true,
@@ -5941,31 +6117,31 @@ fn write_float_bit_depth(bits: u32, exp_bits: u32, w: &mut BitWriter) {
 
 /// The image-level fields `write_image_metadata` serializes.
 #[derive(Clone, Copy)]
-struct ImageMetadataParams<'a> {
-    tone_mapping: ToneMappingParams,
-    color_encoding: &'a ColorEncoding,
+pub(crate) struct ImageMetadataParams<'a> {
+    pub(crate) tone_mapping: ToneMappingParams,
+    pub(crate) color_encoding: &'a ColorEncoding,
     /// The single extra channel: alpha, or K when `black`.
-    alpha: Option<&'a AlphaPlane>,
-    black: bool,
-    icc_profile: Option<&'a [u8]>,
-    bps: BitsPerSample,
-    lossless: bool,
-    xyb_encoded: bool,
+    pub(crate) alpha: Option<&'a AlphaPlane>,
+    pub(crate) black: bool,
+    pub(crate) icc_profile: Option<&'a [u8]>,
+    pub(crate) bps: BitsPerSample,
+    pub(crate) lossless: bool,
+    pub(crate) xyb_encoded: bool,
     /// Opsin matrix of an XYB codestream; a non-default one is signaled.
-    xyb: &'a XybMatrix,
-    grayscale: bool,
-    orientation: Orientation,
+    pub(crate) xyb: &'a XybMatrix,
+    pub(crate) grayscale: bool,
+    pub(crate) orientation: Orientation,
     /// The frame is a lossy modular frame on the 16-bit lattice: the image
     /// declares 16 bits whatever the input depth was.
-    lossy_modular_16: bool,
+    pub(crate) lossy_modular_16: bool,
     /// The extra channel (K, or lossy alpha) sits on that lattice too.
-    extra_16: bool,
+    pub(crate) extra_16: bool,
     /// Frames are coded at the image size over 2, 4 or 8 and scaled back
     /// with this kernel (15, 55 or 210 weights), signaled here.
-    upsampling_kernel: Option<&'a [f32]>,
+    pub(crate) upsampling_kernel: Option<&'a [f32]>,
 }
 
-fn write_image_metadata(
+pub(crate) fn write_image_metadata(
     params: &ImageMetadataParams<'_>,
     scratch: &mut CoderScratch,
     w: &mut BitWriter,

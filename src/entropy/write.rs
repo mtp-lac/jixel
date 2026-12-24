@@ -1130,6 +1130,160 @@ fn gather_hybrid_samples<const TRACK_MAX: bool>(
     (samples, max_values)
 }
 
+/// Adds one band of token streams to per-context histograms under the
+/// default hybrid-uint config: the banded counterpart of the histogram
+/// walk in `optimize_entropy_code_ac_slices`, for callers accumulating
+/// exact histograms over re-tokenized bands.
+pub(crate) fn accumulate_context_histograms(
+    streams: &[Vec<Token>],
+    histograms: &mut [Histogram],
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) {
+    let slices: Vec<TokenSlice<'_>> = streams.iter().map(TokenSlice::from).collect();
+    if let Some(populations) =
+        parallel_context_populations(&slices, histograms.len(), Some(pool), scratch, |token| {
+            uint_encode(token.value).0
+        })
+    {
+        populations.for_each(|context, histogram| {
+            let dst = &mut histograms[context];
+            for (count, &added) in dst.counts.iter_mut().zip(&histogram.counts) {
+                *count += added;
+            }
+            dst.total_count += histogram.total_count;
+        });
+    } else {
+        for tokens in streams {
+            build_histograms(tokens.as_slice(), None, histograms);
+        }
+    }
+}
+
+/// Adds one band of token streams to clustered histograms under the
+/// clusters' hybrid-uint configs (the recount walk, banded).
+pub(crate) fn accumulate_clustered_histograms(
+    streams: &[Vec<Token>],
+    context_map: &[u8],
+    configs: &[HybridUintConfig],
+    histograms: &mut [Histogram],
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) {
+    let slices: Vec<TokenSlice<'_>> = streams.iter().map(TokenSlice::from).collect();
+    let band = clustered_histograms(&slices, context_map, configs, Some(pool), scratch);
+    for (dst, src) in histograms.iter_mut().zip(band) {
+        for (count, added) in dst.counts.iter_mut().zip(src.counts) {
+            *count += added;
+        }
+        dst.total_count += src.total_count;
+    }
+}
+
+/// Gathers hybrid-uint samples (and optionally per-cluster maxima) from
+/// one band of token streams into `samples`, continuing the per-cluster
+/// ordinals in `seen` so the sample set is the one a whole-image gather
+/// in stream order would pick.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gather_hybrid_samples_into(
+    streams: &[Vec<Token>],
+    context_map: &[u8],
+    samples: &mut HybridUintSamples,
+    seen: &mut [usize],
+    mut maxima: Option<&mut [u32]>,
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) {
+    let slices: Vec<TokenSlice<'_>> = streams.iter().map(TokenSlice::from).collect();
+    let track_max = maxima.is_some();
+    let gather =
+        |streams: &[TokenSlice<'_>], samples: &mut HybridUintSamples, max_values: &mut [u32]| {
+            for tokens in streams {
+                tokens.iter().for_each(|token| {
+                    let cluster = context_map[token.context as usize] as usize;
+                    samples.push(cluster, token.value);
+                    if track_max {
+                        max_values[cluster] = max_values[cluster].max(token.value);
+                    }
+                });
+            }
+        };
+    let Some(parts) = parallel_token_parts(&slices, Some(pool)) else {
+        let mut local_maxima = vec![0u32; seen.len()];
+        gather(&slices, samples, &mut local_maxima);
+        if let Some(maxima) = maxima {
+            for (dst, value) in maxima.iter_mut().zip(local_maxima) {
+                *dst = (*dst).max(value);
+            }
+        }
+        for tokens in streams {
+            for token in tokens {
+                seen[context_map[token.context as usize] as usize] += 1;
+            }
+        }
+        return;
+    };
+    let part_counts = pool.steal_map(scratch, parts.len(), |i, _| {
+        let mut counts = vec![0usize; seen.len()];
+        for tokens in &parts[i] {
+            tokens.iter().for_each(|token| {
+                counts[context_map[token.context as usize] as usize] += 1;
+            });
+        }
+        counts
+    });
+    // Prefix counts recover exactly the serial per-cluster sample
+    // ordinals, offset by the tokens earlier bands contributed.
+    let mut running: Vec<usize> = seen.to_vec();
+    let starts: Vec<Vec<usize>> = part_counts
+        .iter()
+        .map(|local| {
+            running
+                .iter_mut()
+                .zip(local)
+                .zip(&samples.strides)
+                .map(|((total, &count), &stride)| {
+                    let remaining = (stride - *total % stride) % stride;
+                    *total += count;
+                    remaining
+                })
+                .collect()
+        })
+        .collect();
+    let partial = pool.steal_map(scratch, parts.len(), |i, _| {
+        let mut local = HybridUintSamples {
+            values: part_counts[i]
+                .iter()
+                .zip(&samples.strides)
+                .map(|(&n, &stride)| Vec::with_capacity(n.div_ceil(stride)))
+                .collect(),
+            strides: samples.strides.clone(),
+            remaining: starts[i].clone(),
+        };
+        let mut local_maxima = vec![0u32; seen.len()];
+        gather(&parts[i], &mut local, &mut local_maxima);
+        (local.values, local_maxima)
+    });
+    for (local, local_maxima) in partial {
+        for (dst, values) in samples.values.iter_mut().zip(local) {
+            dst.extend(values);
+        }
+        if let Some(maxima) = maxima.as_deref_mut() {
+            for (dst, value) in maxima.iter_mut().zip(local_maxima) {
+                *dst = (*dst).max(value);
+            }
+        }
+    }
+    seen.copy_from_slice(&running);
+    for (remaining, (&total, &stride)) in samples
+        .remaining
+        .iter_mut()
+        .zip(seen.iter().zip(&samples.strides))
+    {
+        *remaining = (stride - total % stride) % stride;
+    }
+}
+
 pub(crate) fn build_huffman_codes(
     histograms: &[Histogram],
     huffman_pool: &mut Vec<HuffmanNode>,
@@ -1353,6 +1507,304 @@ where
         ans_symbols: ans.symbols,
         ans_reverse_maps: ans.reverse_maps,
     })
+}
+
+/// A JPEG entropy code clustered from exact per-context histograms,
+/// before hybrid-uint config selection: the histogram-based counterpart
+/// of `optimize_entropy_code_jpeg_ac_streams` /
+/// `optimize_entropy_code_small_streams` for callers that accumulate
+/// histograms over re-tokenized bands instead of retaining token
+/// streams (the chunked JPEG encoder). Clustering is the same code the
+/// stream builders run; config selection then needs per-cluster token
+/// value samples gathered under [`Self::context_map`], and when a
+/// selected config differs from the default the caller recounts the
+/// clustered histograms under the configs and hands them to
+/// [`Self::finish`].
+pub(crate) struct PendingJpegEntropyCode {
+    /// Clustered histograms under the default hybrid-uint config.
+    histograms: Vec<Histogram>,
+    context_map: Vec<u8>,
+    num_contexts: usize,
+    /// Clustered on the rANS model as a small stream.
+    small: bool,
+    configs: Vec<HybridUintConfig>,
+}
+
+impl PendingJpegEntropyCode {
+    /// Clusters per-context histograms (default hybrid-uint config) the
+    /// JPEG way: single-symbol contexts isolated from the prefix-cost
+    /// seeding. `histograms.len()` is the context count.
+    pub(crate) fn cluster(
+        histograms: Vec<Histogram>,
+        huffman_pool: &mut Vec<HuffmanNode>,
+        pool: Option<&ThreadPool>,
+    ) -> Self {
+        Self::cluster_prefix(
+            histograms,
+            true,
+            super::cluster::CLUSTERS_LIMIT,
+            huffman_pool,
+            pool,
+        )
+    }
+
+    /// Clusters per-context histograms the VarDCT way
+    /// (`optimize_entropy_code_ac_streams`): no single-symbol isolation,
+    /// `max_clusters` from the tier's wide-clustering gate.
+    pub(crate) fn cluster_vardct(
+        histograms: Vec<Histogram>,
+        wide_clustering: bool,
+        huffman_pool: &mut Vec<HuffmanNode>,
+        pool: Option<&ThreadPool>,
+    ) -> Self {
+        Self::cluster_prefix(
+            histograms,
+            false,
+            if wide_clustering {
+                super::cluster::CLUSTERS_LIMIT
+            } else {
+                super::cluster::FAST_CLUSTERS_LIMIT
+            },
+            huffman_pool,
+            pool,
+        )
+    }
+
+    fn cluster_prefix(
+        mut histograms: Vec<Histogram>,
+        isolate_single_symbol: bool,
+        max_clusters: usize,
+        huffman_pool: &mut Vec<HuffmanNode>,
+        pool: Option<&ThreadPool>,
+    ) -> Self {
+        let num_contexts = histograms.len();
+        let mut context_map: Vec<u8> = Vec::new();
+        super::cluster::cluster_histograms_with_pool(
+            &mut histograms,
+            &mut context_map,
+            huffman_pool,
+            isolate_single_symbol,
+            max_clusters,
+            pool,
+        );
+        Self {
+            configs: vec![HybridUintConfig::DEFAULT; histograms.len()],
+            histograms,
+            context_map,
+            num_contexts,
+            small: false,
+        }
+    }
+
+    /// The coarse context merge of `optimize_entropy_code_ac_streams_fast`
+    /// (UltraFast) from per-context histograms.
+    pub(crate) fn cluster_coarse(histograms: Vec<Histogram>) -> Self {
+        const COARSE_CLUSTERS: usize = 64;
+        const NZ_CONTEXTS: usize = crate::ac_context::K_NON_ZERO_BUCKETS;
+        let num_contexts = histograms.len();
+        let mut coarse = vec![Histogram::new(); COARSE_CLUSTERS];
+        let mut coarse_map = vec![0usize; num_contexts];
+        for (context, histogram) in histograms.iter().enumerate() {
+            let bucket = if context < NZ_CONTEXTS {
+                context * (COARSE_CLUSTERS / 2) / NZ_CONTEXTS
+            } else {
+                let z_contexts = num_contexts - NZ_CONTEXTS;
+                COARSE_CLUSTERS / 2
+                    + (context - NZ_CONTEXTS) * (COARSE_CLUSTERS / 2) / z_contexts.max(1)
+            };
+            coarse_map[context] = bucket.min(COARSE_CLUSTERS - 1);
+            let dst = &mut coarse[coarse_map[context]];
+            for (out, &count) in dst.counts.iter_mut().zip(histogram.counts.iter()) {
+                *out += count;
+            }
+            dst.total_count += histogram.total_count;
+        }
+        let mut dense = [u8::MAX; COARSE_CLUSTERS];
+        let mut histograms = Vec::new();
+        for (bucket, histogram) in coarse.into_iter().enumerate() {
+            if histogram.total_count != 0 {
+                dense[bucket] = histograms.len() as u8;
+                histograms.push(histogram);
+            }
+        }
+        if histograms.is_empty() {
+            histograms.push(Histogram::new());
+        }
+        let context_map: Vec<u8> = coarse_map
+            .into_iter()
+            .map(|bucket| {
+                if dense[bucket] != u8::MAX {
+                    dense[bucket]
+                } else {
+                    0
+                }
+            })
+            .collect();
+        Self {
+            configs: vec![HybridUintConfig::DEFAULT; histograms.len()],
+            histograms,
+            context_map,
+            num_contexts,
+            small: false,
+        }
+    }
+
+    /// The small-stream clustering of
+    /// `optimize_entropy_code_small_streams` from per-context
+    /// histograms. `None` when fewer than two contexts are in use.
+    pub(crate) fn cluster_small(
+        context_histograms: Vec<Histogram>,
+        max_clusters: usize,
+        pool: &ThreadPool,
+    ) -> Option<Self> {
+        let num_contexts = context_histograms.len();
+        let mut dense = vec![usize::MAX; num_contexts];
+        let mut histograms = Vec::new();
+        for (context, histogram) in context_histograms.into_iter().enumerate() {
+            if histogram.total_count != 0 {
+                dense[context] = histograms.len();
+                histograms.push(histogram);
+            }
+        }
+        if histograms.len() <= 1 {
+            return None;
+        }
+        let mut assignment = vec![0u8; histograms.len()];
+        let n = super::cluster::cluster_histograms_ans(
+            &mut histograms,
+            &mut assignment,
+            Some(pool),
+            true,
+            max_clusters.clamp(1, super::cluster::CLUSTERS_LIMIT),
+            // The small-stream builder reclusters at Fast refinement.
+            2,
+        );
+        histograms.truncate(n);
+        let context_map: Vec<u8> = dense
+            .iter()
+            .map(|&index| {
+                if index == usize::MAX {
+                    0
+                } else {
+                    assignment[index]
+                }
+            })
+            .collect();
+        Some(Self {
+            configs: vec![HybridUintConfig::DEFAULT; histograms.len()],
+            histograms,
+            context_map,
+            num_contexts,
+            small: true,
+        })
+    }
+
+    pub(crate) fn context_map(&self) -> &[u8] {
+        &self.context_map
+    }
+
+    /// Token count per cluster, for sizing the sample gather.
+    pub(crate) fn cluster_counts(&self) -> Vec<usize> {
+        self.histograms
+            .iter()
+            .map(|h| h.total_count as usize)
+            .collect()
+    }
+
+    /// Picks each cluster's hybrid-uint config from sampled token
+    /// values, as the stream builders do. `maxima` (the clusters'
+    /// largest values over all tokens) guards the small-stream pick,
+    /// whose sampling can miss a rare large value; pass `None` for the
+    /// ordinary bundle. `select` is the effort's config-selection knob
+    /// and does not apply to a small stream, which always selects.
+    pub(crate) fn select_configs(
+        &mut self,
+        samples: &HybridUintSamples,
+        maxima: Option<&[u32]>,
+        select: bool,
+        pool: &ThreadPool,
+        scratch: &mut CoderScratch,
+    ) {
+        if !self.small && !select {
+            return;
+        }
+        self.configs = samples.select_with_pool(pool, scratch, 0.995);
+        if let Some(maxima) = maxima {
+            for (config, &max_value) in self.configs.iter_mut().zip(maxima) {
+                let max_symbol = uint_encode_with_config(max_value, *config).0
+                    | ((1u32 << config.lsb_in_token) - 1);
+                if max_symbol as usize >= ALPHABET_SIZE {
+                    *config = HybridUintConfig::DEFAULT;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn configs(&self) -> &[HybridUintConfig] {
+        &self.configs
+    }
+
+    /// Whether the selected configs require recounting the clustered
+    /// histograms before [`Self::finish`].
+    pub(crate) fn needs_recount(&self) -> bool {
+        self.configs.iter().any(|&c| c != HybridUintConfig::DEFAULT)
+    }
+
+    /// Builds the tables for a code frozen from a prefix of the token
+    /// streams (the chunked JPEG encoder's first band) and then used
+    /// for tokens it never saw: every symbol of every cluster is
+    /// floored to a count of one, so later tokens always have a
+    /// codeword / nonzero ANS frequency. Hybrid-uint configs stay at
+    /// the default (selection would remap symbols after flooring),
+    /// and the result must not be refined on the prefix streams,
+    /// which would recount the histograms and drop the floor again.
+    pub(crate) fn finish_frozen(
+        mut self,
+        huffman_pool: &mut Vec<HuffmanNode>,
+        pool: Option<&ThreadPool>,
+    ) -> OwnedEntropyCode {
+        debug_assert!(!self.small);
+        debug_assert!(self.configs.iter().all(|&c| c == HybridUintConfig::DEFAULT));
+        for histogram in &mut self.histograms {
+            for count in &mut histogram.counts {
+                if *count == 0 {
+                    *count = 1;
+                    histogram.total_count += 1;
+                }
+            }
+        }
+        owned_code_from_clustered(
+            &self.histograms,
+            self.context_map,
+            self.configs,
+            self.num_contexts,
+            false,
+            huffman_pool,
+            pool,
+        )
+    }
+
+    /// Builds the tables. `recount` is the clustered histograms under
+    /// the selected configs, required exactly when
+    /// [`Self::needs_recount`] holds.
+    pub(crate) fn finish(
+        self,
+        recount: Option<Vec<Histogram>>,
+        huffman_pool: &mut Vec<HuffmanNode>,
+        pool: Option<&ThreadPool>,
+    ) -> OwnedEntropyCode {
+        debug_assert_eq!(recount.is_some(), self.needs_recount());
+        let histograms = recount.unwrap_or(self.histograms);
+        owned_code_from_clustered(
+            &histograms,
+            self.context_map,
+            self.configs,
+            self.num_contexts,
+            self.small,
+            huffman_pool,
+            pool,
+        )
+    }
 }
 
 pub(crate) fn optimize_entropy_code_ac_streams_fast<'a, I>(
@@ -2251,6 +2703,709 @@ fn entropy_code_from_histograms(
 
 /// The prefix-coded twin of a bundle: its context map and hybrid-uint
 /// configs, with Huffman codes built from the streams' tokens.
+/// Adds one band of token streams to per-context histograms under each
+/// context's cluster config.
+pub(crate) fn accumulate_context_histograms_with(
+    streams: &[Vec<Token>],
+    histograms: &mut [Histogram],
+    context_map: &[u8],
+    configs: &[HybridUintConfig],
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) {
+    let slices: Vec<TokenSlice<'_>> = streams.iter().map(TokenSlice::from).collect();
+    let symbol = |token: &Token| {
+        uint_encode_with_config(
+            token.value,
+            configs[context_map[token.context as usize] as usize],
+        )
+        .0
+    };
+    if let Some(populations) =
+        parallel_context_populations(&slices, histograms.len(), Some(pool), scratch, symbol)
+    {
+        populations.for_each(|context, histogram| {
+            let dst = &mut histograms[context];
+            for (count, &added) in dst.counts.iter_mut().zip(&histogram.counts) {
+                *count += added;
+            }
+            dst.total_count += histogram.total_count;
+        });
+    } else {
+        for tokens in streams {
+            for token in tokens {
+                histograms[token.context as usize].add(symbol(token));
+            }
+        }
+    }
+}
+
+/// Adds one band of token streams to per-context histograms under one
+/// hybrid-uint config, symbols capped at the alphabet end: one config
+/// group's rows for [`smooth_context_map_banded`], counted exactly as
+/// the stream counter counts them.
+pub(crate) fn accumulate_context_rows(
+    streams: &[Vec<Token>],
+    config: HybridUintConfig,
+    histograms: &mut [Histogram],
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) {
+    let slices: Vec<TokenSlice<'_>> = streams.iter().map(TokenSlice::from).collect();
+    let symbol = |token: &Token| {
+        uint_encode_with_config(token.value, config)
+            .0
+            .min(ALPHABET_SIZE as u32 - 1)
+    };
+    if let Some(populations) =
+        parallel_context_populations(&slices, histograms.len(), Some(pool), scratch, symbol)
+    {
+        populations.for_each(|context, histogram| {
+            let dst = &mut histograms[context];
+            for (count, &added) in dst.counts.iter_mut().zip(&histogram.counts) {
+                *count += added;
+            }
+            dst.total_count += histogram.total_count;
+        });
+    } else {
+        for tokens in streams {
+            for token in tokens {
+                histograms[token.context as usize].add(symbol(token));
+            }
+        }
+    }
+}
+
+/// Exact ANS payload bits of one band of streams under `bundle`
+/// (header excluded), counted on the pool.
+fn price_band_streams(
+    streams: &[Vec<Token>],
+    bundle: &AnsBundleRef<'_>,
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> usize {
+    let slices: Vec<TokenSlice<'_>> = streams.iter().map(TokenSlice::from).collect();
+    let code = bundle.token_code();
+    let groups = super::ans::ans_count_groups(&slices);
+    if pool.num_threads() <= 1 || groups.len() <= 1 {
+        groups
+            .iter()
+            .map(|group| super::ans::ans_streams_bits_under(group, &code))
+            .sum()
+    } else {
+        pool.steal_map(scratch, groups.len(), |i, _scratch| {
+            super::ans::ans_streams_bits_under(&groups[i], &code)
+        })
+        .into_iter()
+        .sum()
+    }
+}
+
+fn bundle_header_bits(
+    bundle: &AnsBundleRef<'_>,
+    num_contexts: usize,
+    scratch: &mut CoderScratch,
+) -> usize {
+    let mut header = BitWriter::new();
+    write_entropy_code(
+        &bundle.entropy_code(num_contexts),
+        &mut scratch.huffman_pool,
+        &mut header,
+    );
+    header.bits_written()
+}
+
+fn code_bundle_ref(code: &OwnedEntropyCode) -> AnsBundleRef<'_> {
+    AnsBundleRef {
+        context_map: &code.context_map,
+        configs: &code.hybrid_uint_configs,
+        histograms: &code.ans_histograms,
+        symbols: &code.ans_symbols,
+        reverse_maps: &code.ans_reverse_maps,
+    }
+}
+
+/// Header plus modeled payload from clustered histograms: the banded
+/// counterpart of `coded_bits` for the prefix-twin race.
+fn coded_bits_from_histograms(
+    code: &OwnedEntropyCode,
+    histograms: &[Histogram],
+    num_streams: usize,
+    scratch: &mut CoderScratch,
+) -> u64 {
+    let mut header = BitWriter::new();
+    write_entropy_code(&code.as_ref(), &mut scratch.huffman_pool, &mut header);
+    let mut bits = header.bits_written() as f64 + histogram_payload_bits(code, histograms);
+    if !code.use_prefix_code {
+        bits += 32.0 * num_streams as f64;
+    }
+    bits as u64
+}
+
+/// One bundle of a banded refinement.
+pub(crate) struct BandedRefinement<'a> {
+    pub(crate) code: &'a mut OwnedEntropyCode,
+    pub(crate) refinement: AnsRefinement,
+    /// Streams the bundle codes (for the prefix race's ANS states).
+    pub(crate) num_streams: usize,
+    /// Exact per-context histograms under the default hybrid-uint
+    /// config, for the reclustering proposal; required when the
+    /// refinement reclusters, ignored otherwise.
+    pub(crate) context_histograms: Option<&'a [Histogram]>,
+    /// Exact per-context histograms under the code's current cluster
+    /// configs, when the caller already accumulated them (the chunked
+    /// encoder's histogram/recount passes); saves the refinement's
+    /// first source walk.
+    pub(crate) context_histograms_config: Option<&'a [Histogram]>,
+}
+
+/// A re-tokenizable token source for banded refinement: each call
+/// walks every band once, feeding the sink `(bundle, streams)` per
+/// band and bundle, streams in bundle order. The caller re-decodes
+/// its input per call; nothing is retained between calls.
+pub(crate) type BandedTokenSink<'a> = dyn FnMut(usize, &[Vec<Token>], &mut CoderScratch) + 'a;
+
+pub(crate) type BandedTokenSource<'a> = dyn FnMut(&mut CoderScratch, &mut BandedTokenSink<'_>) -> Result<(), crate::util::EncodeError>
+    + 'a;
+
+struct BandedBundleState {
+    active: bool,
+    refinement: AnsRefinement,
+    num_streams: usize,
+    context_histograms: Vec<Histogram>,
+    clustered: Vec<Histogram>,
+    used: Vec<bool>,
+    incumbent_bits: Option<usize>,
+    prefix: Option<OwnedEntropyCode>,
+    prefix_bits: u64,
+}
+
+/// `refine_entropy_bundle` for several bundles at once over a
+/// re-tokenizable source, sharing each source walk between bundles:
+/// the chunked JPEG encoder's DC and AC codes, whose tokens are
+/// re-derived band by band instead of retained. The steps mirror the
+/// stream refinement (Slow cluster refinement, reclustering or batch
+/// relocation, precision refinement, unused-context fill, prefix-twin
+/// race) with the same proposals and exact ANS acceptance pricing;
+/// ExtraSlow's exhaustive config search is not run. Bundles already
+/// prefix-coded are left alone, as in the stream refinement.
+pub(crate) fn refine_entropy_bundles_banded(
+    bundles: &mut [BandedRefinement<'_>],
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+    source: &mut BandedTokenSource<'_>,
+) -> Result<(), crate::util::EncodeError> {
+    let mut states: Vec<BandedBundleState> = bundles
+        .iter()
+        .map(|bundle| {
+            let refinement = match bundle.refinement {
+                AnsRefinement::FastNoRace => AnsRefinement::Fast { recluster: false },
+                other => other,
+            };
+            BandedBundleState {
+                active: !bundle.code.use_prefix_code,
+                refinement,
+                num_streams: bundle.num_streams,
+                context_histograms: vec![Histogram::new(); bundle.code.context_map.len()],
+                clustered: Vec::new(),
+                used: vec![false; bundle.code.context_map.len()],
+                incumbent_bits: None,
+                prefix: None,
+                prefix_bits: 0,
+            }
+        })
+        .collect();
+    if states.iter().all(|state| !state.active) {
+        return Ok(());
+    }
+
+    // Walk 1: per-context histograms under the current configs and the
+    // incumbent's exact bits, for active bundles whose caller did not
+    // already accumulate the histograms. Bundles with supplied
+    // histograms price their incumbent alongside the first candidate.
+    let supplied: Vec<bool> = bundles
+        .iter()
+        .map(|bundle| bundle.context_histograms_config.is_some())
+        .collect();
+    for (bundle, state) in bundles.iter().zip(&mut states) {
+        if let Some(histograms) = bundle.context_histograms_config {
+            state.context_histograms = histograms.to_vec();
+        }
+    }
+    if states
+        .iter()
+        .zip(&supplied)
+        .any(|(state, &supplied)| state.active && !supplied)
+    {
+        let mut incumbent_data = vec![0usize; bundles.len()];
+        let maps: Vec<Vec<u8>> = bundles.iter().map(|b| b.code.context_map.clone()).collect();
+        let configs: Vec<Vec<HybridUintConfig>> = bundles
+            .iter()
+            .map(|b| b.code.hybrid_uint_configs.clone())
+            .collect();
+        let refs: Vec<Option<AnsBundleRef<'_>>> = bundles
+            .iter()
+            .zip(&states)
+            .zip(&supplied)
+            .map(|((bundle, state), &supplied)| {
+                (state.active && !supplied).then(|| code_bundle_ref(bundle.code))
+            })
+            .collect();
+        source(scratch, &mut |index, streams, scratch| {
+            if !states[index].active || supplied[index] {
+                return;
+            }
+            accumulate_context_histograms_with(
+                streams,
+                &mut states[index].context_histograms,
+                &maps[index],
+                &configs[index],
+                pool,
+                scratch,
+            );
+            incumbent_data[index] +=
+                price_band_streams(streams, refs[index].as_ref().unwrap(), pool, scratch);
+        })?;
+        for (index, (bundle, state)) in bundles.iter().zip(&mut states).enumerate() {
+            if state.active && !supplied[index] {
+                state.incumbent_bits = Some(
+                    bundle_header_bits(
+                        &code_bundle_ref(bundle.code),
+                        bundle.code.orig_num_contexts,
+                        scratch,
+                    ) + incumbent_data[index],
+                );
+            }
+        }
+    }
+    for (bundle, state) in bundles.iter().zip(&mut states) {
+        if !state.active {
+            continue;
+        }
+        state.clustered = vec![Histogram::new(); bundle.code.hybrid_uint_configs.len()];
+        for (context, histogram) in state.context_histograms.iter().enumerate() {
+            if histogram.total_count != 0 {
+                state.used[context] = true;
+            }
+            let cluster = &mut state.clustered[bundle.code.context_map[context] as usize];
+            for (count, &added) in cluster.counts.iter_mut().zip(&histogram.counts) {
+                *count += added;
+            }
+            cluster.total_count += histogram.total_count;
+        }
+        if !matches!(bundle.refinement, AnsRefinement::FastNoRace) {
+            let prefix = prefix_alternative_from_histograms(bundle.code, &state.clustered, scratch);
+            state.prefix_bits =
+                coded_bits_from_histograms(&prefix, &state.clustered, state.num_streams, scratch);
+            state.prefix = Some(prefix);
+        }
+    }
+
+    // Acceptance phases price every bundle's candidate in one walk.
+    fn accept_phase(
+        bundles: &mut [BandedRefinement<'_>],
+        states: &mut [BandedBundleState],
+        proposals: Vec<Option<AnsClusterProposal>>,
+        pool: &ThreadPool,
+        scratch: &mut CoderScratch,
+        source: &mut BandedTokenSource<'_>,
+    ) -> Result<(), crate::util::EncodeError> {
+        let candidates: Vec<Option<(AnsClusterProposal, AnsCodeStorage, usize)>> = proposals
+            .into_iter()
+            .zip(bundles.iter())
+            .map(|(proposal, bundle)| {
+                proposal.map(|proposal| {
+                    let ans = build_ans_storage(&proposal.0, Some(pool));
+                    let header = bundle_header_bits(
+                        &AnsBundleRef {
+                            context_map: &proposal.1,
+                            configs: &proposal.2,
+                            histograms: &ans.histograms,
+                            symbols: &ans.symbols,
+                            reverse_maps: &ans.reverse_maps,
+                        },
+                        bundle.code.orig_num_contexts,
+                        scratch,
+                    );
+                    (proposal, ans, header)
+                })
+            })
+            .collect();
+        if candidates.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let mut data = vec![0usize; bundles.len()];
+        let mut incumbent_data = vec![0usize; bundles.len()];
+        let incumbent_refs: Vec<Option<AnsBundleRef<'_>>> = bundles
+            .iter()
+            .zip(states.iter())
+            .zip(candidates.iter())
+            .map(|((bundle, state), candidate)| {
+                (candidate.is_some() && state.incumbent_bits.is_none())
+                    .then(|| code_bundle_ref(bundle.code))
+            })
+            .collect();
+        source(scratch, &mut |index, streams, scratch| {
+            if let Some((proposal, ans, _)) = &candidates[index] {
+                data[index] += price_band_streams(
+                    streams,
+                    &AnsBundleRef {
+                        context_map: &proposal.1,
+                        configs: &proposal.2,
+                        histograms: &ans.histograms,
+                        symbols: &ans.symbols,
+                        reverse_maps: &ans.reverse_maps,
+                    },
+                    pool,
+                    scratch,
+                );
+                if let Some(incumbent) = &incumbent_refs[index] {
+                    incumbent_data[index] += price_band_streams(streams, incumbent, pool, scratch);
+                }
+            }
+        })?;
+        for (index, (bundle, state)) in bundles.iter().zip(states.iter_mut()).enumerate() {
+            if incumbent_refs[index].is_some() {
+                state.incumbent_bits = Some(
+                    bundle_header_bits(
+                        &code_bundle_ref(bundle.code),
+                        bundle.code.orig_num_contexts,
+                        scratch,
+                    ) + incumbent_data[index],
+                );
+            }
+        }
+        for (index, (candidate, (bundle, state))) in candidates
+            .into_iter()
+            .zip(bundles.iter_mut().zip(states.iter_mut()))
+            .enumerate()
+        {
+            let Some(((histograms, map, configs), ans, header)) = candidate else {
+                continue;
+            };
+            let candidate_bits = header + data[index];
+            if candidate_bits >= state.incumbent_bits.unwrap() {
+                continue;
+            }
+            state.incumbent_bits = Some(candidate_bits);
+            state.clustered = histograms;
+            bundle.code.context_map = map;
+            bundle.code.prefix_codes =
+                build_huffman_codes(&state.clustered, &mut scratch.huffman_pool);
+            bundle.code.hybrid_uint_configs = configs;
+            bundle.code.ans_histograms = ans.histograms;
+            bundle.code.ans_pricing_freqs = ans.pricing_freqs;
+            bundle.code.ans_symbols = ans.symbols;
+            bundle.code.ans_reverse_maps = ans.reverse_maps;
+        }
+        Ok(())
+    }
+
+    // Slow: the incumbent cluster refinement first.
+    if states
+        .iter()
+        .any(|state| state.active && matches!(state.refinement, AnsRefinement::Slow))
+    {
+        let proposals = bundles
+            .iter()
+            .zip(&states)
+            .map(|(bundle, state)| {
+                if !state.active
+                    || !matches!(state.refinement, AnsRefinement::Slow)
+                    || bundle.code.hybrid_uint_configs.len() <= 1
+                {
+                    return None;
+                }
+                propose_ans_cluster_refinement(
+                    &state.clustered,
+                    &state.context_histograms,
+                    &bundle.code.context_map,
+                    &bundle.code.hybrid_uint_configs,
+                    Some(pool),
+                )
+            })
+            .collect();
+        accept_phase(bundles, &mut states, proposals, pool, scratch, source)?;
+    }
+
+    // Reclustering (Medium and up) or batch relocation (Fast).
+    let recluster = |state: &BandedBundleState| {
+        state.active && !matches!(state.refinement, AnsRefinement::Fast { recluster: false })
+    };
+    if states.iter().any(|state| {
+        state.active && matches!(state.refinement, AnsRefinement::Fast { recluster: false })
+    }) {
+        let proposals = bundles
+            .iter()
+            .zip(&states)
+            .map(|(bundle, state)| {
+                if !state.active
+                    || !matches!(state.refinement, AnsRefinement::Fast { recluster: false })
+                    || bundle.code.hybrid_uint_configs.len() <= 1
+                {
+                    return None;
+                }
+                propose_ans_cluster_batch_from(
+                    state.clustered.clone(),
+                    &state.context_histograms,
+                    bundle.code.context_map.clone(),
+                    bundle.code.hybrid_uint_configs.clone(),
+                )
+            })
+            .collect();
+        accept_phase(bundles, &mut states, proposals, pool, scratch, source)?;
+    }
+    if states.iter().any(recluster) {
+        // ANS-model clustering from the exact default-config histograms,
+        // then a samples walk and, when a config moves, a recount walk.
+        let mut pending: Vec<Option<(Vec<Histogram>, Vec<u8>)>> = bundles
+            .iter()
+            .zip(&states)
+            .map(|(bundle, state)| {
+                if !recluster(state) {
+                    return None;
+                }
+                ans_recluster_map(
+                    bundle
+                        .context_histograms
+                        .expect("reclustering needs default-config histograms"),
+                    state.refinement,
+                    super::cluster::CLUSTERS_LIMIT,
+                    pool,
+                )
+            })
+            .collect();
+        if pending.iter().any(Option::is_some) {
+            let mut samples: Vec<Option<HybridUintSamples>> = pending
+                .iter()
+                .map(|pending| {
+                    pending.as_ref().map(|(histograms, _)| {
+                        HybridUintSamples::new(
+                            &histograms
+                                .iter()
+                                .map(|h| h.total_count as usize)
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                })
+                .collect();
+            let mut seen: Vec<Vec<usize>> = pending
+                .iter()
+                .map(|pending| {
+                    pending
+                        .as_ref()
+                        .map(|(histograms, _)| vec![0usize; histograms.len()])
+                        .unwrap_or_default()
+                })
+                .collect();
+            let mut maxima: Vec<Vec<u32>> = pending
+                .iter()
+                .map(|pending| {
+                    pending
+                        .as_ref()
+                        .map(|(histograms, _)| vec![0u32; histograms.len()])
+                        .unwrap_or_default()
+                })
+                .collect();
+            let maps: Vec<Option<Vec<u8>>> = pending
+                .iter()
+                .map(|pending| pending.as_ref().map(|(_, map)| map.clone()))
+                .collect();
+            source(scratch, &mut |index, streams, scratch| {
+                if let (Some(samples), Some(map)) = (&mut samples[index], &maps[index]) {
+                    gather_hybrid_samples_into(
+                        streams,
+                        map,
+                        samples,
+                        &mut seen[index],
+                        Some(&mut maxima[index]),
+                        pool,
+                        scratch,
+                    );
+                }
+            })?;
+            let mut configs: Vec<Option<Vec<HybridUintConfig>>> = pending
+                .iter()
+                .zip(&states)
+                .zip(samples.iter().zip(&maxima))
+                .map(|((pending, state), (samples, maxima))| {
+                    pending.as_ref().map(|_| {
+                        select_recluster_configs(
+                            samples.as_ref().unwrap(),
+                            maxima,
+                            state.refinement,
+                            pool,
+                            scratch,
+                        )
+                    })
+                })
+                .collect();
+            if configs.iter().flatten().any(|configs| {
+                configs
+                    .iter()
+                    .any(|&config| config != HybridUintConfig::DEFAULT)
+            }) {
+                let mut recount: Vec<Option<Vec<Histogram>>> = pending
+                    .iter()
+                    .zip(&configs)
+                    .map(|(pending, configs)| match (pending, configs) {
+                        (Some((histograms, _)), Some(configs))
+                            if configs
+                                .iter()
+                                .any(|&config| config != HybridUintConfig::DEFAULT) =>
+                        {
+                            Some(vec![Histogram::new(); histograms.len()])
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                source(scratch, &mut |index, streams, scratch| {
+                    if let (Some(histograms), Some(map), Some(configs)) =
+                        (&mut recount[index], &maps[index], &configs[index])
+                    {
+                        accumulate_clustered_histograms(
+                            streams, map, configs, histograms, pool, scratch,
+                        );
+                    }
+                })?;
+                for (pending, recount) in pending.iter_mut().zip(recount) {
+                    if let (Some((histograms, _)), Some(recount)) = (pending, recount) {
+                        *histograms = recount;
+                    }
+                }
+            }
+            let proposals = pending
+                .into_iter()
+                .zip(configs.iter_mut())
+                .map(|(pending, configs)| {
+                    pending.map(|(histograms, map)| (histograms, map, configs.take().unwrap()))
+                })
+                .collect();
+            accept_phase(bundles, &mut states, proposals, pool, scratch, source)?;
+        }
+    }
+
+    // Precision refinement on the final tables.
+    {
+        let candidates: Vec<Option<(AnsCodeStorage, usize)>> = bundles
+            .iter()
+            .zip(&states)
+            .map(|(bundle, state)| {
+                if !state.active || bundle.code.ans_histograms.is_empty() {
+                    return None;
+                }
+                propose_ans_precisions(&state.clustered, bundle.code, pool, scratch).map(|ans| {
+                    let header = bundle_header_bits(
+                        &AnsBundleRef {
+                            context_map: &bundle.code.context_map,
+                            configs: &bundle.code.hybrid_uint_configs,
+                            histograms: &ans.histograms,
+                            symbols: &ans.symbols,
+                            reverse_maps: &ans.reverse_maps,
+                        },
+                        bundle.code.orig_num_contexts,
+                        scratch,
+                    );
+                    (ans, header)
+                })
+            })
+            .collect();
+        if candidates.iter().any(Option::is_some) {
+            let maps: Vec<Vec<u8>> = bundles.iter().map(|b| b.code.context_map.clone()).collect();
+            let configs: Vec<Vec<HybridUintConfig>> = bundles
+                .iter()
+                .map(|b| b.code.hybrid_uint_configs.clone())
+                .collect();
+            let mut data = vec![0usize; bundles.len()];
+            let mut incumbent_data = vec![0usize; bundles.len()];
+            let incumbent_refs: Vec<Option<AnsBundleRef<'_>>> = bundles
+                .iter()
+                .zip(states.iter())
+                .zip(candidates.iter())
+                .map(|((bundle, state), candidate)| {
+                    (candidate.is_some() && state.incumbent_bits.is_none())
+                        .then(|| code_bundle_ref(bundle.code))
+                })
+                .collect();
+            source(scratch, &mut |index, streams, scratch| {
+                if let Some((ans, _)) = &candidates[index] {
+                    data[index] += price_band_streams(
+                        streams,
+                        &AnsBundleRef {
+                            context_map: &maps[index],
+                            configs: &configs[index],
+                            histograms: &ans.histograms,
+                            symbols: &ans.symbols,
+                            reverse_maps: &ans.reverse_maps,
+                        },
+                        pool,
+                        scratch,
+                    );
+                    if let Some(incumbent) = &incumbent_refs[index] {
+                        incumbent_data[index] +=
+                            price_band_streams(streams, incumbent, pool, scratch);
+                    }
+                }
+            })?;
+            for (index, (bundle, state)) in bundles.iter().zip(states.iter_mut()).enumerate() {
+                if incumbent_refs[index].is_some() {
+                    state.incumbent_bits = Some(
+                        bundle_header_bits(
+                            &code_bundle_ref(bundle.code),
+                            bundle.code.orig_num_contexts,
+                            scratch,
+                        ) + incumbent_data[index],
+                    );
+                }
+            }
+            for (index, (candidate, (bundle, state))) in candidates
+                .into_iter()
+                .zip(bundles.iter_mut().zip(states.iter_mut()))
+                .enumerate()
+            {
+                let Some((ans, header)) = candidate else {
+                    continue;
+                };
+                let candidate_bits = header + data[index];
+                if candidate_bits >= state.incumbent_bits.unwrap() {
+                    continue;
+                }
+                state.incumbent_bits = Some(candidate_bits);
+                bundle.code.ans_histograms = ans.histograms;
+                bundle.code.ans_symbols = ans.symbols;
+                bundle.code.ans_reverse_maps = ans.reverse_maps;
+            }
+        }
+    }
+
+    for (bundle, state) in bundles.iter_mut().zip(&mut states) {
+        if !state.active {
+            continue;
+        }
+        fill_unused_contexts_used(bundle.code, &state.used, scratch);
+        if let Some(prefix) = state.prefix.take() {
+            // The prefix twin was priced on the clustering refinement
+            // started from; its histograms are the initial clustered
+            // ones only when nothing was accepted, so reprice the
+            // incumbent on the final clustered histograms and compare
+            // against the twin on its own. (The stream refinement
+            // prices both on the same tokens; the histogram model
+            // prices each on its own clustering, which is the same
+            // token population.)
+            let incumbent_bits = coded_bits_from_histograms(
+                bundle.code,
+                &state.clustered,
+                state.num_streams,
+                scratch,
+            );
+            if state.prefix_bits < incumbent_bits {
+                *bundle.code = prefix;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn prefix_alternative(
     code: &OwnedEntropyCode,
     streams: &[TokenSlice<'_>],
@@ -2264,9 +3419,17 @@ fn prefix_alternative(
         pool,
         scratch,
     );
+    prefix_alternative_from_histograms(code, &histograms, scratch)
+}
+
+fn prefix_alternative_from_histograms(
+    code: &OwnedEntropyCode,
+    histograms: &[Histogram],
+    scratch: &mut CoderScratch,
+) -> OwnedEntropyCode {
     OwnedEntropyCode {
         context_map: code.context_map.clone(),
-        prefix_codes: build_huffman_codes(&histograms, &mut scratch.huffman_pool),
+        prefix_codes: build_huffman_codes(histograms, &mut scratch.huffman_pool),
         hybrid_uint_configs: code.hybrid_uint_configs.clone(),
         orig_context_map: code.orig_context_map.clone(),
         orig_num_contexts: code.orig_num_contexts,
@@ -2461,21 +3624,29 @@ fn fill_unused_contexts(
     streams: &[TokenSlice<'_>],
     scratch: &mut CoderScratch,
 ) -> bool {
-    if code.orig_context_map.is_some() || code.context_map.len() <= 1 {
-        return false;
-    }
     let mut used = vec![false; code.context_map.len()];
     for tokens in streams {
         tokens.iter().for_each(|token| {
             used[token.context as usize] = true;
         });
     }
+    fill_unused_contexts_used(code, &used, scratch)
+}
+
+fn fill_unused_contexts_used(
+    code: &mut OwnedEntropyCode,
+    used: &[bool],
+    scratch: &mut CoderScratch,
+) -> bool {
+    if code.orig_context_map.is_some() || code.context_map.len() <= 1 {
+        return false;
+    }
     if used.iter().all(|&u| u) {
         return false;
     }
     let mut filled = code.context_map.clone();
     let mut previous = 0u8;
-    for (entry, &used) in filled.iter_mut().zip(&used) {
+    for (entry, &used) in filled.iter_mut().zip(used) {
         if used {
             previous = *entry;
         } else {
@@ -2702,9 +3873,21 @@ where
     I: IntoIterator,
     I::Item: Into<TokenSlice<'a>>,
 {
-    /// The shortest path is linear in the clusters and so is its price table.
+    if !smooth_context_map_possible(code) {
+        return false;
+    }
+    let num_contexts = code.context_map.len();
+    let streams: Vec<TokenSlice<'_>> = streams.into_iter().map(Into::into).collect();
+    let group_configs = distinct_configs(code);
+    let rows = ContextRows::count(&streams, num_contexts, &group_configs, pool, scratch);
+    smooth_with_rows(code, &group_configs, &rows, pool, scratch)
+}
+
+/// Whether [`smooth_context_map`] could change `code` at all: its
+/// token-independent preconditions. The chunked encoder checks this
+/// before paying a re-tokenize walk to count the rows.
+pub(crate) fn smooth_context_map_possible(code: &OwnedEntropyCode) -> bool {
     const MAX_CLUSTERS: usize = 64;
-    const ROUNDS: usize = 3;
     let num_contexts = code.context_map.len();
     if code.orig_context_map.is_some()
         || num_contexts <= 1
@@ -2712,18 +3895,72 @@ where
     {
         return false;
     }
-    let breaks = |map: &[u8]| map.windows(2).filter(|w| w[0] != w[1]).count();
-    if breaks(&code.context_map) < code.hybrid_uint_configs.len() {
-        return false;
-    }
-    let streams: Vec<TokenSlice<'_>> = streams.into_iter().map(Into::into).collect();
+    let breaks = code.context_map.windows(2).filter(|w| w[0] != w[1]).count();
+    breaks >= code.hybrid_uint_configs.len()
+}
+
+/// The distinct hybrid-uint configs of `code`, in first-use order: the
+/// config groups [`smooth_context_map_banded`] counts rows under.
+pub(crate) fn smooth_config_groups(code: &OwnedEntropyCode) -> Vec<HybridUintConfig> {
+    distinct_configs(code)
+}
+
+fn distinct_configs(code: &OwnedEntropyCode) -> Vec<HybridUintConfig> {
     let mut group_configs: Vec<HybridUintConfig> = Vec::new();
     for &config in &code.hybrid_uint_configs {
         if !group_configs.contains(&config) {
             group_configs.push(config);
         }
     }
-    let rows = ContextRows::count(&streams, num_contexts, &group_configs, pool, scratch);
+    group_configs
+}
+
+/// [`smooth_context_map`] from per-context histograms counted band by
+/// band: `rows[g][context]` is the context's symbol histogram under
+/// config group `g` of [`smooth_config_groups`], with symbols capped
+/// at the alphabet end exactly as the stream counter caps them.
+pub(crate) fn smooth_context_map_banded(
+    code: &mut OwnedEntropyCode,
+    rows: &[Vec<Histogram>],
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> bool {
+    if !smooth_context_map_possible(code) {
+        return false;
+    }
+    let group_configs = distinct_configs(code);
+    debug_assert_eq!(rows.len(), group_configs.len());
+    let rows: Vec<ContextRows> = rows
+        .iter()
+        .map(|group| {
+            let mut offsets = Vec::with_capacity(group.len() + 1);
+            let mut counts = Vec::new();
+            offsets.push(0);
+            for histogram in group {
+                let width = histogram
+                    .counts
+                    .iter()
+                    .rposition(|&count| count != 0)
+                    .map_or(0, |symbol| symbol + 1);
+                counts.extend_from_slice(&histogram.counts[..width]);
+                offsets.push(counts.len());
+            }
+            ContextRows { offsets, counts }
+        })
+        .collect();
+    smooth_with_rows(code, &group_configs, &rows, pool, scratch)
+}
+
+fn smooth_with_rows(
+    code: &mut OwnedEntropyCode,
+    group_configs: &[HybridUintConfig],
+    rows: &[ContextRows],
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> bool {
+    const ROUNDS: usize = 3;
+    let num_contexts = code.context_map.len();
+    let breaks = |map: &[u8]| map.windows(2).filter(|w| w[0] != w[1]).count();
     let used: Vec<usize> = (0..num_contexts)
         .filter(|&context| !rows[0].row(context).is_empty())
         .collect();
@@ -2751,7 +3988,7 @@ where
     let mut cost = vec![0.0f32; used.len() * num_clusters];
     let mut from = vec![0u8; used.len() * num_clusters];
     for round in 0..ROUNDS {
-        let histograms = histograms_from_rows(&map, &used, &group_of, &rows);
+        let histograms = histograms_from_rows(&map, &used, &group_of, rows);
         // A symbol the cluster has never seen is priced as a count of one
         // half; a cluster the rounds have emptied stays empty.
         let prices: Vec<[f32; ALPHABET_SIZE]> = histograms
@@ -2852,12 +4089,12 @@ where
     let old_bits = header_bits(code, scratch)
         + histogram_payload_bits(
             code,
-            &histograms_from_rows(&code.context_map, &used, &group_of, &rows),
+            &histograms_from_rows(&code.context_map, &used, &group_of, rows),
         );
     for mut map in [Some(map), first].into_iter().flatten() {
         // Clusters left without contexts drop out.
         let mut configs = code.hybrid_uint_configs.clone();
-        let mut counted = histograms_from_rows(&map, &used, &group_of, &rows);
+        let mut counted = histograms_from_rows(&map, &used, &group_of, rows);
         if counted.iter().any(|h| h.total_count == 0) {
             compact_ans_clusters(&mut counted, &mut map, &mut configs);
         }
@@ -2880,6 +4117,32 @@ where
     false
 }
 
+/// Precision-refined ANS tables for the clustered histograms, or
+/// `None` when no cluster's table moves.
+fn propose_ans_precisions(
+    histograms: &[Histogram],
+    code: &OwnedEntropyCode,
+    thread_pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> Option<AnsCodeStorage> {
+    let proposals = thread_pool.steal_map(scratch, histograms.len(), |i, _| {
+        refine_ans_histogram_precision(&histograms[i].counts, &code.ans_histograms[i])
+    });
+    if proposals.iter().all(Option::is_none) {
+        return None;
+    }
+    let selected = proposals
+        .into_iter()
+        .zip(&code.ans_histograms)
+        .map(|(proposal, incumbent)| proposal.unwrap_or_else(|| incumbent.clone()))
+        .collect();
+    Some(build_ans_storage_from_selected(
+        histograms,
+        selected,
+        Some(thread_pool),
+    ))
+}
+
 fn refine_ans_precisions(
     code: &mut OwnedEntropyCode,
     streams: &[TokenSlice<'_>],
@@ -2897,18 +4160,10 @@ fn refine_ans_precisions(
         Some(thread_pool),
         scratch,
     );
-    let proposals = thread_pool.steal_map(scratch, histograms.len(), |i, _| {
-        refine_ans_histogram_precision(&histograms[i].counts, &code.ans_histograms[i])
-    });
-    if proposals.iter().all(Option::is_none) {
+    let Some(candidate_ans) = propose_ans_precisions(&histograms, code, thread_pool, scratch)
+    else {
         return false;
-    }
-    let selected = proposals
-        .into_iter()
-        .zip(&code.ans_histograms)
-        .map(|(proposal, incumbent)| proposal.unwrap_or_else(|| incumbent.clone()))
-        .collect();
-    let candidate_ans = build_ans_storage_from_selected(&histograms, selected, Some(thread_pool));
+    };
     let original = AnsBundleRef {
         context_map: &code.context_map,
         configs: &code.hybrid_uint_configs,
@@ -2956,6 +4211,92 @@ fn refine_ans_precisions(
 /// Empty contexts must remain in the signaled map, but need not participate
 /// in the cluster search. Build dense populations without allocating a full
 /// 128-bin histogram for every unused AC context.
+/// ANS-model clustering of the used contexts' default-config
+/// histograms: clustered histograms and the context map. `None` when
+/// fewer than two contexts are in use.
+fn ans_recluster_map(
+    context_histograms: &[Histogram],
+    refinement: AnsRefinement,
+    max_clusters: usize,
+    thread_pool: &ThreadPool,
+) -> Option<(Vec<Histogram>, Vec<u8>)> {
+    let mut dense = vec![usize::MAX; context_histograms.len()];
+    let mut histograms = Vec::new();
+    for (context, histogram) in context_histograms.iter().enumerate() {
+        if histogram.total_count != 0 {
+            dense[context] = histograms.len();
+            histograms.push(histogram.clone());
+        }
+    }
+    ans_recluster_map_from_dense(histograms, dense, refinement, max_clusters, thread_pool)
+}
+
+fn ans_recluster_map_from_dense(
+    mut histograms: Vec<Histogram>,
+    dense: Vec<usize>,
+    refinement: AnsRefinement,
+    max_clusters: usize,
+    thread_pool: &ThreadPool,
+) -> Option<(Vec<Histogram>, Vec<u8>)> {
+    if histograms.len() <= 1 {
+        return None;
+    }
+    let mut assignment = vec![0u8; histograms.len()];
+    let n = super::cluster::cluster_histograms_ans(
+        &mut histograms,
+        &mut assignment,
+        Some(thread_pool),
+        true,
+        max_clusters,
+        match refinement {
+            AnsRefinement::Slow => 6,
+            _ => 2,
+        },
+    );
+    histograms.truncate(n);
+    let context_map: Vec<u8> = dense
+        .iter()
+        .map(|&index| {
+            if index == usize::MAX {
+                0
+            } else {
+                assignment[index]
+            }
+        })
+        .collect();
+    Some((histograms, context_map))
+}
+
+/// Hybrid-uint configs for a reclustering proposal, from sampled token
+/// values with the maxima guard sampling can miss.
+fn select_recluster_configs(
+    samples: &HybridUintSamples,
+    max_values: &[u32],
+    refinement: AnsRefinement,
+    thread_pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> Vec<HybridUintConfig> {
+    let mut configs = samples.select_with_pool(
+        thread_pool,
+        scratch,
+        if matches!(refinement, AnsRefinement::Slow) {
+            1.0
+        } else {
+            0.995
+        },
+    );
+    // Sampling may miss a rare large value. Check a conservative upper bound
+    // for every selected configuration before rebuilding fixed-size tables.
+    for (config, &max_value) in configs.iter_mut().zip(max_values) {
+        let max_symbol =
+            uint_encode_with_config(max_value, *config).0 | ((1u32 << config.lsb_in_token) - 1);
+        if max_symbol as usize >= ALPHABET_SIZE {
+            *config = HybridUintConfig::DEFAULT;
+        }
+    }
+    configs
+}
+
 fn propose_ans_reclustering(
     streams: &[TokenSlice<'_>],
     num_contexts: usize,
@@ -2996,53 +4337,12 @@ fn propose_ans_reclustering(
             });
         }
     }
-    if histograms.len() <= 1 {
-        return None;
-    }
-    let mut assignment = vec![0u8; histograms.len()];
-    let n = super::cluster::cluster_histograms_ans(
-        &mut histograms,
-        &mut assignment,
-        Some(thread_pool),
-        true,
-        max_clusters,
-        match refinement {
-            AnsRefinement::Slow => 6,
-            _ => 2,
-        },
-    );
-    histograms.truncate(n);
-    let context_map: Vec<u8> = dense
-        .iter()
-        .map(|&index| {
-            if index == usize::MAX {
-                0
-            } else {
-                assignment[index]
-            }
-        })
-        .collect();
+    let (mut histograms, context_map) =
+        ans_recluster_map_from_dense(histograms, dense, refinement, max_clusters, thread_pool)?;
     let counts: Vec<usize> = histograms.iter().map(|h| h.total_count as usize).collect();
     let (samples, max_values) =
         gather_hybrid_samples::<true>(streams, &context_map, &counts, Some(thread_pool), scratch);
-    let mut configs = samples.select_with_pool(
-        thread_pool,
-        scratch,
-        if matches!(refinement, AnsRefinement::Slow) {
-            1.0
-        } else {
-            0.995
-        },
-    );
-    // Sampling may miss a rare large value. Check a conservative upper bound
-    // for every selected configuration before rebuilding fixed-size tables.
-    for (config, &max_value) in configs.iter_mut().zip(&max_values) {
-        let max_symbol =
-            uint_encode_with_config(max_value, *config).0 | ((1u32 << config.lsb_in_token) - 1);
-        if max_symbol as usize >= ALPHABET_SIZE {
-            *config = HybridUintConfig::DEFAULT;
-        }
-    }
+    let configs = select_recluster_configs(&samples, &max_values, refinement, thread_pool, scratch);
     if configs.iter().any(|&c| c != HybridUintConfig::DEFAULT) {
         histograms =
             clustered_histograms(streams, &context_map, &configs, Some(thread_pool), scratch);
@@ -3059,8 +4359,8 @@ fn propose_ans_cluster_batch(
     }
     let mut histograms = vec![Histogram::new(); code.hybrid_uint_configs.len()];
     let mut contexts = vec![Histogram::new(); code.context_map.len()];
-    let mut map = code.context_map.clone();
-    let mut configs = code.hybrid_uint_configs.clone();
+    let map = code.context_map.clone();
+    let configs = code.hybrid_uint_configs.clone();
     for tokens in streams {
         tokens.iter().for_each(|token| {
             let context = token.context as usize;
@@ -3070,6 +4370,17 @@ fn propose_ans_cluster_batch(
             histograms[cluster].add(symbol);
         });
     }
+    propose_ans_cluster_batch_from(histograms, &contexts, map, configs)
+}
+
+/// The batch relocation/merging search over per-context histograms
+/// under the clusters' configs.
+fn propose_ans_cluster_batch_from(
+    mut histograms: Vec<Histogram>,
+    contexts: &[Histogram],
+    mut map: Vec<u8>,
+    mut configs: Vec<HybridUintConfig>,
+) -> Option<AnsClusterProposal> {
     // Pack descending frequency and ascending context ID so integer sorting
     // preserves the existing order without a separate histogram comparator.
     // Only u32 token context IDs can populate these nonempty histograms.
@@ -3303,18 +4614,43 @@ fn optimize_entropy_code_ac_slices(
         );
     }
 
-    let prefix_codes = build_huffman_codes(&histograms, huffman_pool);
+    owned_code_from_clustered(
+        &histograms,
+        context_map,
+        hybrid_uint_configs,
+        num_contexts,
+        false,
+        huffman_pool,
+        pool,
+    )
+}
+
+/// Tables for clustered histograms under their hybrid-uint configs: the
+/// shared tail of the stream and histogram code builders. `force_ans`
+/// is the small-stream bundle, which never falls back to prefix codes.
+fn owned_code_from_clustered(
+    histograms: &[Histogram],
+    context_map: Vec<u8>,
+    hybrid_uint_configs: Vec<HybridUintConfig>,
+    num_contexts: usize,
+    force_ans: bool,
+    huffman_pool: &mut Vec<HuffmanNode>,
+    pool: Option<&ThreadPool>,
+) -> OwnedEntropyCode {
+    let prefix_codes = build_huffman_codes(histograms, huffman_pool);
 
     let mut ans = AnsCodeStorage::default();
-    if ANS_ENABLED {
+    if force_ans {
+        ans = build_ans_storage(histograms, pool);
+    } else if ANS_ENABLED {
         let depths: Vec<[u8; ALPHABET_SIZE]> = prefix_codes.iter().map(|c| c.depths).collect();
         let selected_histograms: Vec<AnsHistogram> = histograms
             .iter()
             .map(|h| optimize_ans_histogram(&h.counts))
             .collect();
-        ans.use_prefix_code = choose_use_prefix_code(&histograms, &selected_histograms, &depths);
+        ans.use_prefix_code = choose_use_prefix_code(histograms, &selected_histograms, &depths);
         if !ans.use_prefix_code {
-            ans = build_ans_storage_from_selected(&histograms, selected_histograms, pool);
+            ans = build_ans_storage_from_selected(histograms, selected_histograms, pool);
         }
     }
 

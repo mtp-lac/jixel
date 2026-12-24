@@ -183,10 +183,7 @@ fn collect_stats(
         if let Some(comp) = ss.component(jpg, p) {
             for by in 0..dim.ysize_blocks >> ss.vshift[p] {
                 for bx in 0..dim.xsize_blocks >> ss.hshift[p] {
-                    let dc = i32::from(
-                        comp.coeffs[(by * comp.width_in_blocks + bx) * DCT_BLOCK_SIZE]
-                            + ss.dc_offset[p],
-                    );
+                    let dc = i32::from(comp.block_dc(bx, by) + ss.dc_offset[p]);
                     counts[(dc + 32768).clamp(0, 65535) as usize] += 1;
                 }
             }
