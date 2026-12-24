@@ -118,11 +118,7 @@ impl<T: Copy + Default> Plane<T> {
     /// Rows actually stored (`ysize()` for whole planes).
     #[inline]
     pub(crate) fn stored_rows(&self) -> usize {
-        if self.xsize == 0 {
-            0
-        } else {
-            self.data.len() / self.xsize
-        }
+        self.data.len().checked_div(self.xsize).unwrap_or(0)
     }
 
     #[inline]

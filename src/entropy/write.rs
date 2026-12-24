@@ -2863,10 +2863,9 @@ pub(crate) struct BandedRefinement<'a> {
 /// walks every band once, feeding the sink `(bundle, streams)` per
 /// band and bundle, streams in bundle order. The caller re-decodes
 /// its input per call; nothing is retained between calls.
-pub(crate) type BandedTokenSource<'a> = dyn FnMut(
-        &mut CoderScratch,
-        &mut dyn FnMut(usize, &[Vec<Token>], &mut CoderScratch),
-    ) -> Result<(), crate::util::EncodeError>
+pub(crate) type BandedTokenSink<'a> = dyn FnMut(usize, &[Vec<Token>], &mut CoderScratch) + 'a;
+
+pub(crate) type BandedTokenSource<'a> = dyn FnMut(&mut CoderScratch, &mut BandedTokenSink<'_>) -> Result<(), crate::util::EncodeError>
     + 'a;
 
 struct BandedBundleState {
@@ -3989,7 +3988,7 @@ fn smooth_with_rows(
     let mut cost = vec![0.0f32; used.len() * num_clusters];
     let mut from = vec![0u8; used.len() * num_clusters];
     for round in 0..ROUNDS {
-        let histograms = histograms_from_rows(&map, &used, &group_of, &rows);
+        let histograms = histograms_from_rows(&map, &used, &group_of, rows);
         // A symbol the cluster has never seen is priced as a count of one
         // half; a cluster the rounds have emptied stays empty.
         let prices: Vec<[f32; ALPHABET_SIZE]> = histograms
@@ -4090,12 +4089,12 @@ fn smooth_with_rows(
     let old_bits = header_bits(code, scratch)
         + histogram_payload_bits(
             code,
-            &histograms_from_rows(&code.context_map, &used, &group_of, &rows),
+            &histograms_from_rows(&code.context_map, &used, &group_of, rows),
         );
     for mut map in [Some(map), first].into_iter().flatten() {
         // Clusters left without contexts drop out.
         let mut configs = code.hybrid_uint_configs.clone();
-        let mut counted = histograms_from_rows(&map, &used, &group_of, &rows);
+        let mut counted = histograms_from_rows(&map, &used, &group_of, rows);
         if counted.iter().any(|h| h.total_count == 0) {
             compact_ans_clusters(&mut counted, &mut map, &mut configs);
         }

@@ -71,7 +71,7 @@ pub(in crate::lossless) const LOCAL_PALETTE_MAX_COLORS: usize = 1024;
 /// The flat local-palette frame keeps the original 256-color cap: it codes
 /// every group without the learned tree, so wider palettes only buy it a
 /// losing candidate (a 1000-color synthetic: +21% encode, no bytes).
-const FLAT_LOCAL_PALETTE_MAX_COLORS: usize = 256;
+pub(in crate::lossless) const FLAT_LOCAL_PALETTE_MAX_COLORS: usize = 256;
 
 const LOCAL_PALETTE_MIN_COVERAGE_NUM: usize = 1;
 
@@ -96,7 +96,7 @@ pub(in crate::lossless) struct LocalPaletteGroup {
 }
 
 impl LocalPaletteGroup {
-    pub(super) fn tokenize(
+    pub(in crate::lossless) fn tokenize(
         &self,
         num_contexts: usize,
         predictors: &[u32],
@@ -178,11 +178,11 @@ pub(crate) fn write_local_lz_stream(
     write_lz_section(lz, num_contexts as u32, &code, min_symbol, writer);
 }
 
-pub(super) struct LocalPalettePrice {
+pub(in crate::lossless) struct LocalPalettePrice {
     bits: usize,
     index_cost: SqueezePredictorCost,
-    pub(super) predictors: [u32; 2],
-    pub(super) stream: Option<BitWriter>,
+    pub(in crate::lossless) predictors: [u32; 2],
+    pub(in crate::lossless) stream: Option<BitWriter>,
 }
 
 /// Bits of one order of a group palette under the flat coder: its chosen
@@ -266,7 +266,7 @@ fn price_local_palette(
 /// estimator misranks them by a few percent on illustrations; the coder's
 /// own price does not. Returns the winner with its bits and index costs.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn race_local_palette_orders(
+pub(in crate::lossless) fn race_local_palette_orders(
     palette: LocalPaletteGroup,
     orders: Vec<Vec<i32>>,
     nb_chans: usize,
@@ -313,7 +313,7 @@ pub(super) fn race_local_palette_orders(
 /// plain channels, both priced by the flat coder. Returns the palette when
 /// it is the smaller.
 #[allow(clippy::too_many_arguments)]
-fn local_palette_is_better(
+pub(in crate::lossless) fn local_palette_is_better(
     palette: LocalPaletteGroup,
     linear: &Image3Si,
     alpha: Option<&AlphaPlane>,
@@ -397,7 +397,7 @@ fn local_palette_is_better(
 }
 
 /// The flat path's builder: the original 256-color cap.
-fn build_local_palette_group(
+pub(in crate::lossless) fn build_local_palette_group(
     linear: &Image3Si,
     alpha: Option<&AlphaPlane>,
     num_color: usize,

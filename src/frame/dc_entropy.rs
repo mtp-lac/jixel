@@ -955,7 +955,7 @@ pub(crate) fn race_dc_wp_params(
                          scratch: &mut CoderScratch| {
             // Under the MA arm the candidate parameters are priced first
             // under the incumbent's tree and code.
-            if let Some(dc) = dc_entropy.dc_tokens_with_wp(ctx, scratch, &dc_datas, params) {
+            if let Some(dc) = dc_entropy.dc_tokens_with_wp(ctx, scratch, dc_datas, params) {
                 let estimate =
                     dc_entropy.bits_with(num_dc_groups, scratch, &dc, params, &dc_entropy.code);
                 if estimate * 10_000 >= best_bits * (10_000 + DC_WP_SKIP_MARGIN_PER_10K) {
@@ -977,7 +977,7 @@ pub(crate) fn race_dc_wp_params(
             let candidate = prepare_dc_entropy(
                 ctx,
                 scratch,
-                &dc_datas,
+                dc_datas,
                 num_dc_groups,
                 epf_sharpness,
                 use_dc_frame,
@@ -1003,7 +1003,7 @@ pub(crate) fn race_dc_wp_params(
             || (wp_effort.dc_wp_fit_on_win
                 && dc_entropy.wp_params != crate::weighted_predictor::WpParams::DEFAULT)
         {
-            let fitted = fit_dc_wp_params(ctx, scratch, &dc_datas, dc_entropy.wp_params);
+            let fitted = fit_dc_wp_params(ctx, scratch, dc_datas, dc_entropy.wp_params);
             if fitted != dc_entropy.wp_params {
                 offer(fitted, &mut dc_entropy, scratch);
             }

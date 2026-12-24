@@ -81,6 +81,7 @@ fn mixed_wp_contexts_preserve_other_channels_predictors_and_leaf_contexts() {
             tokenize_channel_with_wp(
                 &image,
                 Some(&alpha),
+                0,
                 width,
                 0,
                 0,

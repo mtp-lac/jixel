@@ -505,6 +505,145 @@ fn rank_rcts_at(
     ranked
 }
 
+/// [`rank_rcts_at`] accumulated row by row, for band-streamed encoding:
+/// feed every YCoCg row in order with [`BandRctRanker::feed_row`], then
+/// [`BandRctRanker::finish`] ranks exactly as `rank_rcts_at` over the whole
+/// planes (same plane dedupe, sampled rows, histograms and summation order).
+/// Only the scored rows and their predecessors are transformed.
+pub(super) struct BandRctRanker {
+    xsize: usize,
+    row_step: usize,
+    candidates: Vec<u32>,
+    candidate_planes: Vec<[(usize, usize); 3]>,
+    jobs: Vec<BandRctJob>,
+}
+
+struct BandRctJob {
+    rct: u32,
+    score: [bool; 3],
+    hist: [[u64; RCT_NUM_CONTEXTS * RCT_ALPHABET]; 3],
+    extra_bits: [u64; 3],
+    prev: Vec<i32>,
+    cur: Vec<i32>,
+}
+
+impl BandRctRanker {
+    pub(super) fn new(xsize: usize, row_step: usize, candidates: &[u32]) -> Self {
+        let mut planes = Vec::new();
+        let mut jobs = Vec::new();
+        let candidate_planes: Vec<_> = candidates
+            .iter()
+            .map(|&rct| {
+                let mut score = [false; 3];
+                let formulas = RctPlane::for_transform(rct);
+                let job = jobs.len();
+                let indices: [(usize, usize); 3] = std::array::from_fn(|ch| {
+                    let plane = formulas[ch];
+                    if let Some((_, index)) = planes.iter().find(|&&(p, _)| p == plane) {
+                        *index
+                    } else {
+                        let index = (job, ch);
+                        planes.push((plane, index));
+                        score[ch] = true;
+                        index
+                    }
+                });
+                if score.contains(&true) {
+                    jobs.push(BandRctJob {
+                        rct,
+                        score,
+                        hist: [[0; RCT_NUM_CONTEXTS * RCT_ALPHABET]; 3],
+                        extra_bits: [0; 3],
+                        prev: vec![0; 3 * xsize],
+                        cur: vec![0; 3 * xsize],
+                    });
+                }
+                indices
+            })
+            .collect();
+        Self {
+            xsize,
+            row_step,
+            candidates: candidates.to_vec(),
+            candidate_planes,
+            jobs,
+        }
+    }
+
+    /// Whether row `y` is scored or is a scored row's predecessor, and so
+    /// must be fed; other rows may be skipped entirely.
+    pub(super) fn row_needed(&self, y: usize) -> bool {
+        y.is_multiple_of(self.row_step) || (y + 1).is_multiple_of(self.row_step)
+    }
+
+    pub(super) fn feed_row(&mut self, y: usize, ycocg: [&[i32]; 3]) {
+        let scored = y.is_multiple_of(self.row_step);
+        if !scored && !(y + 1).is_multiple_of(self.row_step) {
+            return;
+        }
+        let xsize = self.xsize;
+        let transform = crate::lossless::selected_rct_row_fn();
+        for job in &mut self.jobs {
+            let (out0, rest) = job.cur.split_at_mut(xsize);
+            let (out1, out2) = rest.split_at_mut(xsize);
+            transform(ycocg, job.rct, [out0, out1, out2]);
+            if scored {
+                for (ch, chist) in job
+                    .hist
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(ch, _)| job.score[*ch])
+                {
+                    let crow = &job.cur[ch * xsize..][..xsize];
+                    let prow = &job.prev[ch * xsize..][..xsize];
+                    job.extra_bits[ch] += rct_gradient_row(crow, prow, y == 0, chist);
+                }
+            }
+            std::mem::swap(&mut job.prev, &mut job.cur);
+        }
+    }
+
+    pub(super) fn finish(self, entropy_of_hist: EntropyOfHistFn) -> Vec<(u32, f32)> {
+        let costs: Vec<[RctPlaneCost; 3]> = self
+            .jobs
+            .iter()
+            .map(|job| {
+                let mut costs: [RctPlaneCost; 3] = Default::default();
+                for (ch, chist) in job.hist.iter().enumerate().filter(|(ch, _)| job.score[*ch]) {
+                    costs[ch].extra_bits = job.extra_bits[ch];
+                    for (entropy, h) in costs[ch]
+                        .entropy
+                        .iter_mut()
+                        .zip(chist.as_chunks::<RCT_ALPHABET>().0)
+                    {
+                        *entropy = entropy_of_hist(h, h.iter().sum());
+                    }
+                }
+                costs
+            })
+            .collect();
+        let mut ranked: Vec<_> = self
+            .candidates
+            .iter()
+            .zip(self.candidate_planes)
+            .map(|(&rct, indices)| {
+                let costs = indices.map(|(job, ch)| &costs[job][ch]);
+                // Retain the original floating-point addition order.
+                let extra_bits = costs.iter().map(|cost| cost.extra_bits).sum::<u64>();
+                let mut total = extra_bits as f32;
+                for cost in costs {
+                    for entropy in cost.entropy {
+                        total += entropy;
+                    }
+                }
+                (rct, total)
+            })
+            .collect();
+        crate::util::sort_small_by(&mut ranked, |a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        ranked
+    }
+}
+
 /// The YCoCg planes re-expressed under `rct`, in parallel row bands.
 pub(super) fn rct_planes(
     linear: &Image3Si,

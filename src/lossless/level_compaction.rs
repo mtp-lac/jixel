@@ -53,18 +53,18 @@ const RGB_BLOCK: usize = 256;
 /// Rows between the ones of the first, sampled histogram. A level missing
 /// from it may be in the image, so it only tells which frames deserve the
 /// complete one.
-const SAMPLE_ROW_STEP: usize = 8;
+pub(in crate::lossless) const SAMPLE_ROW_STEP: usize = 8;
 
 /// A channel is compacted when its ranks are estimated to cost at least
 /// this many bits per sample less than its levels.
-const MIN_GAIN_BITS: f64 = 0.03;
+pub(in crate::lossless) const MIN_GAIN_BITS: f64 = 0.03;
 
 /// Frames below this many pixels keep their levels: the palettes would be a
 /// visible share of such a file.
-const MIN_PIXELS: usize = 1 << 14;
+pub(in crate::lossless) const MIN_PIXELS: usize = 1 << 14;
 
 /// A channel's palette holds at most one level per this many pixels.
-const MIN_PIXELS_PER_LEVEL: usize = 16;
+pub(in crate::lossless) const MIN_PIXELS_PER_LEVEL: usize = 16;
 
 /// One channel's palette.
 pub(crate) struct LevelPalette {
@@ -198,7 +198,7 @@ fn histograms(
 /// channel with gaps where few samples lie gains little whatever share of
 /// its range is unused, and one with gaps under its densest levels gains
 /// although most of the range is in use.
-fn level_gain(counts: &[u32]) -> (usize, f64) {
+pub(in crate::lossless) fn level_gain(counts: &[u32]) -> (usize, f64) {
     let used: Vec<(usize, u32)> = counts
         .iter()
         .enumerate()

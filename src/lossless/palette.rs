@@ -73,6 +73,10 @@ pub(super) use global::{
     TENTATIVE_PALETTE_COARSE_LEAD, bilevel_screen_share, build_global_palettes, is_bilevel_image,
     screen_share,
 };
+pub(in crate::lossless) use local::{
+    FLAT_LOCAL_PALETTE_MAX_COLORS, build_local_palette_group, local_palette_is_better,
+    local_palette_order_candidates, race_local_palette_orders, write_local_lz_stream,
+};
 pub(super) use local::{
     LOCAL_PALETTE_MAX_COLORS, LocalPaletteGroup, build_local_palette_group_limited,
     ordered_local_palette, try_encode_local_palette_multi_group,

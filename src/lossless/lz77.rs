@@ -40,9 +40,10 @@ mod window_tests;
 mod write;
 
 pub(super) use entropy::{
-    FastPrefix, build_lz_pixel_code_tails, build_lz_pixel_code_tails_with, estimate_coded_bits,
-    estimate_literal_and_run_bits, estimate_literal_and_run_bits_single,
-    estimate_parsed_streams_bits, estimate_streams_bits,
+    FastPrefix, build_lz_pixel_code_from_histograms, build_lz_pixel_code_tails,
+    build_lz_pixel_code_tails_with, estimate_coded_bits, estimate_literal_and_run_bits,
+    estimate_literal_and_run_bits_single, estimate_parsed_streams_bits, estimate_streams_bits,
+    lz_add_histograms, merge_histograms,
 };
 pub(crate) use entropy::{build_lz_pixel_code, build_lz_pixel_code_ans, lz77_literals};
 pub(super) use priced::{

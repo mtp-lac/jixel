@@ -172,7 +172,7 @@ fn count_wide_histograms<T: LzTokenSource>(
 
 /// Accumulate per raw context before clustering and return the extra bits.
 #[inline]
-fn lz_add_histograms<I>(
+pub(in crate::lossless) fn lz_add_histograms<I>(
     toks: I,
     histograms: &mut [Histogram],
     min_symbol: u32,
@@ -681,7 +681,7 @@ fn map_streams_indexed<R: Send, T: LzTokenSource>(
         .collect()
 }
 
-fn merge_histograms(into: &mut [Histogram], from: &[Histogram]) {
+pub(in crate::lossless) fn merge_histograms(into: &mut [Histogram], from: &[Histogram]) {
     for (a, b) in into.iter_mut().zip(from) {
         for (x, y) in a.counts.iter_mut().zip(&b.counts) {
             *x += y;
@@ -796,6 +796,106 @@ pub(in crate::lossless) fn build_lz_pixel_code_tails_with<
         pool,
         scratch,
         huffman_pool,
+    )
+}
+
+/// The unrefined code [`build_lz_pixel_code_tails_with`] builds, from exact
+/// per-context histograms accumulated without retaining the token streams
+/// (the chunked flat encoder's band passes). `histograms` holds one entry
+/// per context (`nb_chans + 1`, the last the distance context), counted with
+/// [`lz_add_histograms`] over the same streams; `tails` are the streams'
+/// constant tails. Clustering, pinned tails, default hybrid-uint configs
+/// and finishing match the unrefined branch of
+/// `build_lz_pixel_code_slices` exactly, so equal histograms build an equal
+/// code.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::lossless) fn build_lz_pixel_code_from_histograms<'scratch>(
+    histograms_in: &[Histogram],
+    tails: &[ConstantTail],
+    nb_chans: usize,
+    min_symbol: u32,
+    ans_cluster: bool,
+    ans: bool,
+    scratch: &'scratch mut LzEntropyScratch,
+    huffman_pool: &mut Vec<crate::entropy::HuffmanNode>,
+) -> EntropyCode<'scratch> {
+    let num_contexts = nb_chans + 1;
+    assert!(num_contexts <= LZ77_MAX_CONTEXTS);
+    assert_eq!(histograms_in.len(), num_contexts);
+    let LzEntropyScratch {
+        histograms,
+        prefix_codes,
+        context_map,
+        configs,
+        clustering,
+        ans: ans_scratch,
+    } = scratch;
+    grow_entropy_scratch(histograms, num_contexts, Histogram::new());
+    let histograms = &mut histograms[..num_contexts];
+    histograms.clone_from_slice(histograms_in);
+
+    // A constant tail's context is clustered alone (see
+    // `build_lz_pixel_code_slices`).
+    let tail_counts = tail_counts(tails);
+    let pinned: Vec<(u32, Histogram)> = tail_counts
+        .iter()
+        .map(|&(context, count)| {
+            let mut hist = std::mem::take(&mut histograms[context as usize]);
+            hist.counts[0] += count;
+            hist.total_count += count;
+            (context, hist)
+        })
+        .collect();
+
+    let cluster_limit = if ans_cluster {
+        crate::entropy::ANS_CLUSTERS_LIMIT
+    } else {
+        crate::entropy::CLUSTERS_LIMIT
+    };
+    let max_clusters = cluster_limit - pinned.len();
+    let mut num_clusters = if ans_cluster {
+        crate::entropy::cluster_histograms_ans(
+            histograms,
+            &mut context_map[..num_contexts],
+            None,
+            false,
+            max_clusters,
+            2,
+        )
+    } else {
+        cluster_histograms_fixed(
+            histograms,
+            &mut context_map[..num_contexts],
+            false,
+            max_clusters,
+            clustering,
+            huffman_pool,
+        )
+    };
+    if !pinned.is_empty() {
+        for (context, hist) in pinned {
+            assert!(
+                num_clusters < histograms.len(),
+                "a cluster slot for the constant tail"
+            );
+            histograms[num_clusters] = hist;
+            context_map[context as usize] = num_clusters as u8;
+            num_clusters += 1;
+        }
+        num_clusters =
+            compact_clusters_first_use(&mut context_map[..num_contexts], histograms, num_clusters);
+    }
+    configs[..num_clusters].fill(HybridUintConfig::DEFAULT);
+    finish_lz_entropy(
+        &histograms[..num_clusters],
+        None,
+        prefix_codes,
+        &context_map[..num_contexts],
+        &configs[..num_clusters],
+        ans_scratch,
+        huffman_pool,
+        ans,
+        min_symbol,
     )
 }
 

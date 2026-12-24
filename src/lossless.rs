@@ -38,9 +38,11 @@
 //! live in their own module trees; `header` and `tree` serialize shared syntax.
 //! `near_lossless` is the bounded-error pre-pass applied before the exact coder.
 
+mod chunked;
 #[cfg(test)]
 #[path = "lossless/tests/constant_channel_tests.rs"]
 mod constant_channel_tests;
+pub(crate) use chunked::ChunkedLossless;
 mod context;
 #[cfg(test)]
 #[path = "lossless/tests/context_tree_tests.rs"]

@@ -41,7 +41,7 @@ use crate::coder_scratch::CoderScratch;
 use crate::dc_group_data::DcGroupData;
 use crate::entropy::AnsRefinement;
 use crate::entropy::{
-    BandedRefinement, Histogram, HybridUintSamples, PendingJpegEntropyCode, Token,
+    BandedRefinement, BandedTokenSink, Histogram, HybridUintSamples, PendingJpegEntropyCode, Token,
     accumulate_context_histograms, accumulate_context_histograms_with, gather_hybrid_samples_into,
     pack_signed, refine_entropy_bundles_banded, write_ans_tokens, write_entropy_code, write_token,
 };
@@ -2767,6 +2767,9 @@ fn section_bytes(mut section: BitWriter) -> Vec<u8> {
     section.into_bytes()
 }
 
+/// One band's DC and AC token streams, in group order.
+type BandTokenStreams = (Vec<Vec<Token>>, Vec<Vec<Token>>);
+
 /// Statistics and sizing passes of the chunked transcode. `jpg` is the
 /// header-only parse (no coefficient planes); `make_decoder` creates a
 /// fresh band decoder over the input for each pass. The gate (sequential
@@ -2842,10 +2845,10 @@ pub(crate) fn prepare_chunked<'a>(
             }
         }
     }
-    if let Some(c) = &cfl {
-        if c.tiles_all_zero(0, stats_rows.div_ceil(CFL_TILE_DIM_IN_BLOCKS)) {
-            cfl = None;
-        }
+    if let Some(c) = &cfl
+        && c.tiles_all_zero(0, stats_rows.div_ceil(CFL_TILE_DIM_IN_BLOCKS))
+    {
+        cfl = None;
     }
 
     let flat_ctx = dim.xsize_blocks * dim.ysize_blocks <= FLAT_BLOCK_CTX_BLOCKS;
@@ -2887,7 +2890,7 @@ pub(crate) fn prepare_chunked<'a>(
                        scratch: &mut CoderScratch,
                        band_jpg: &JpegData,
                        band: (usize, usize)|
-     -> Result<(Vec<Vec<Token>>, Vec<Vec<Token>>), EncodeError> {
+     -> Result<BandTokenStreams, EncodeError> {
         let gy0 = band.0 / DC_GROUP_DIM_IN_BLOCKS;
         let gy1 = band.1.div_ceil(DC_GROUP_DIM_IN_BLOCKS);
         let dc_pairs = pool
@@ -3143,7 +3146,7 @@ pub(crate) fn prepare_chunked<'a>(
                 },
             ];
             let mut source = |scratch: &mut CoderScratch,
-                              sink: &mut dyn FnMut(usize, &[Vec<Token>], &mut CoderScratch)|
+                              sink: &mut BandedTokenSink<'_>|
              -> Result<(), EncodeError> {
                 let mut decoder = make_decoder();
                 for &band in &band_list {
@@ -3184,12 +3187,13 @@ pub(crate) fn prepare_chunked<'a>(
         // First-band mode froze only the CfL enable decision; later
         // bands' tiles are fitted here, before they are tokenized,
         // and the retained maps serve the emission passes.
-        if first_band_only && band_index > 0 {
-            if let Some(c) = &mut cfl {
-                let ty0 = band.0 / CFL_TILE_DIM_IN_BLOCKS;
-                let ty1 = band.1.div_ceil(CFL_TILE_DIM_IN_BLOCKS);
-                c.fit_tiles(&band_jpg, &dim, &ss, ty0, ty1, &pool, &mut scratch);
-            }
+        if first_band_only
+            && band_index > 0
+            && let Some(c) = &mut cfl
+        {
+            let ty0 = band.0 / CFL_TILE_DIM_IN_BLOCKS;
+            let ty1 = band.1.div_ceil(CFL_TILE_DIM_IN_BLOCKS);
+            c.fit_tiles(&band_jpg, &dim, &ss, ty0, ty1, &pool, &mut scratch);
         }
         let gy0 = band.0 / DC_GROUP_DIM_IN_BLOCKS;
         let gy1 = band.1.div_ceil(DC_GROUP_DIM_IN_BLOCKS);

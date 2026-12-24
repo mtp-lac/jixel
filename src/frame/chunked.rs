@@ -86,11 +86,11 @@ use crate::encode_image::{
 };
 use crate::encoding_context::{EncodingContext, FrameRole};
 use crate::entropy::{
-    BandedRefinement, FrozenTokenPrices, Histogram, HybridUintSamples, OwnedEntropyCode,
-    PendingJpegEntropyCode, Token, accumulate_context_histograms_with, accumulate_context_rows,
-    gather_hybrid_samples_into, refine_entropy_bundles_banded, smooth_config_groups,
-    smooth_context_map_banded, smooth_context_map_possible, uint_encode, write_ans_tokens,
-    write_token,
+    BandedRefinement, BandedTokenSink, FrozenTokenPrices, Histogram, HybridUintSamples,
+    OwnedEntropyCode, PendingJpegEntropyCode, Token, accumulate_context_histograms_with,
+    accumulate_context_rows, gather_hybrid_samples_into, refine_entropy_bundles_banded,
+    smooth_config_groups, smooth_context_map_banded, smooth_context_map_possible, uint_encode,
+    write_ans_tokens, write_token,
 };
 use crate::image::{Image3F, Plane};
 use crate::patches::VarDctFrameKind;
@@ -844,7 +844,7 @@ impl<'a> Encoder<'a> {
             let ctx = &self.ctx;
             let bands = self.bands.clone();
             let mut source = |scratch: &mut CoderScratch,
-                              sink: &mut dyn FnMut(usize, &[Vec<Token>], &mut CoderScratch)|
+                              sink: &mut BandedTokenSink<'_>|
              -> Result<(), EncodeError> {
                 for &(y0, y1) in &bands {
                     let slab =
@@ -1175,10 +1175,10 @@ impl<'a> Encoder<'a> {
                     pending.sort_by_key(|(idx, _)| *idx);
                     while pending.first().is_some_and(|(idx, _)| *idx == next_group) {
                         let (_, bytes) = pending.remove(0);
-                        if write_error.is_none() {
-                            if let Err(e) = emit_chunk(out, &bytes) {
-                                write_error = Some(e);
-                            }
+                        if write_error.is_none()
+                            && let Err(e) = emit_chunk(out, &bytes)
+                        {
+                            write_error = Some(e);
                         }
                         next_group += 1;
                     }
@@ -1300,7 +1300,7 @@ fn slab_xyb(
         .steal_for_each_mut(scratch, &mut bands, |i, band, _scratch| {
             let src = &input[offsets[i] * 3..][..band[0].len() * 3];
             let [r, g, b] = band;
-            transform.transform_block(src.as_chunks::<3>().0, [r.as_mut(), g.as_mut(), b.as_mut()]);
+            transform.transform_block(src.as_chunks::<3>().0, [r, g, b]);
         });
     crate::xyb::to_xyb_in_place_with_fn(
         ctx.to_xyb_band,
@@ -1311,6 +1311,16 @@ fn slab_xyb(
     );
     Ok(slab)
 }
+
+type BandAcGroup = (
+    usize,
+    usize,
+    usize,
+    PendingAcGroup,
+    crate::image::Image3S,
+    Option<crate::group::SourceDc>,
+    Option<OrderStats>,
+);
 
 /// Tokenize one band's AC groups in parallel, in task order.
 #[allow(clippy::too_many_arguments)]
@@ -1329,15 +1339,7 @@ fn band_ac_groups(
     collect_stats: bool,
     y0: usize,
     y1: usize,
-) -> Vec<(
-    usize,
-    usize,
-    usize,
-    PendingAcGroup,
-    crate::image::Image3S,
-    Option<crate::group::SourceDc>,
-    Option<OrderStats>,
-)> {
+) -> Vec<BandAcGroup> {
     let tasks: Vec<(usize, usize, usize)> = ac_tasks
         .iter()
         .copied()
